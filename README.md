@@ -68,6 +68,11 @@ Para probar en una computadora: `python3 -m http.server 8787` dentro de la carpe
 - Solidez: si el iPhone cierra la base de datos con la app en segundo plano, se reabre sola; la cámara no se abre dos
   veces con un doble toque; al grabar se usa el reloj de la cámara (menos cuadros dobles) y, si el codificador se
   atrasa, no se acumulan cuadros en la memoria.
+- **Importar un evento armado** (pantalla de Inicio, debajo del perfil): un archivo `.evento360` hecho en la PC con
+  `node herramientasarmar-evento.js "Matiné" "carpeta con las canciones" 60` trae el perfil del evento (sin marco ni
+  texto) y sus canciones ya cortadas desde la parte más fuerte, con el volumen parejo. Al importarlo queda elegido, sus
+  canciones prendidas y las demás apagadas (no se borran). Las canciones no van en la app publicada: el archivo se pasa
+  al teléfono. Prueba: `testevento.js`.
 - **Perfiles del evento** (pantalla de Inicio): toda la configuración (texto o PNG, placa final, velocidades, efectos,
   música, salida y nombre del evento) se guarda con un nombre y se cambia con un toque. Sirve para dejar preparados
   los eventos de la noche antes de salir. Las canciones son las mismas para todos los perfiles.

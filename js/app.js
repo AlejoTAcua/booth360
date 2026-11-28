@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { loadSettings, saveSettings, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
+import { loadSettings, saveSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
 import { support, openCamera, closeCamera, cameraSettings, recordClip } from './capture.js';
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
@@ -485,8 +485,52 @@ function renderProfiles() {
   sel.value = state.settings.profileName && p[state.settings.profileName] ? state.settings.profileName : '';
   $('btnProfileDel').disabled = !sel.value;
 }
+// Evento armado en la PC (archivo .evento360): trae la configuración del evento y sus canciones ya cortadas. Al
+// importarlo se guardan las canciones en el teléfono, se crea el perfil con ese nombre y queda elegido.
+// { format: 'booth360-evento', name, settings: {...}, onlyTheseTracks, tracks: [{ name, start, duration, mime, data (base64) }] }
+async function importEventFile(file) {
+  let pkg;
+  try { pkg = JSON.parse(await file.text()); } catch (e) { toast('Ese archivo no es un evento de Booth 360'); return; }
+  if (!pkg || pkg.format !== 'booth360-evento' || !pkg.name) { toast('Ese archivo no es un evento de Booth 360'); return; }
+  try {
+    const tracks = Array.isArray(pkg.tracks) ? pkg.tracks : [];
+    const old = await db.byKind('music');
+    const names = new Set(tracks.map((t) => t.name));
+    let n = 0;
+    for (const t of tracks) {
+      busy(`Guardando ${t.name}…`, tracks.length ? n / tracks.length : null);
+      const bin = atob(t.data);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: t.mime || 'audio/mpeg' });
+      let duration = +t.duration || 0;
+      if (!duration) { try { duration = (await decodeAudio(blob)).duration; } catch (e) { /* */ } }
+      for (const o of old) if (o.name === t.name) await db.del('assets', o.id); // la misma canción no queda dos veces
+      await db.put('assets', { id: db.uid(), kind: 'music', name: t.name, blob, start: +t.start || 0, enabled: true, duration, created: Date.now() + n });
+      n++;
+    }
+    // Las canciones son las mismas para todos los perfiles: si el evento pide solo las suyas, las demás se apagan (no se borran).
+    if (pkg.onlyTheseTracks && tracks.length) for (const o of old) if (!names.has(o.name) && o.enabled !== false) await db.put('assets', { ...o, enabled: false });
+    const given = pkg.settings || {};
+    const snap = { ...structuredClone(DEFAULTS), ...structuredClone(given) };
+    for (const k of Object.keys(DEFAULTS)) if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k])) snap[k] = { ...structuredClone(DEFAULTS[k]), ...structuredClone(given[k] || {}) };
+    delete snap.profileName;
+    const p = loadProfiles();
+    p[pkg.name] = snap;
+    localStorage.setItem(PKEY, JSON.stringify(p));
+    saveSettings({ ...structuredClone(snap), profileName: pkg.name });
+    busy(false);
+    alert(`Evento “${pkg.name}” importado${tracks.length ? ` con ${tracks.length} canción(es)` : ''}.`);
+    location.reload();
+  } catch (e) {
+    console.error(e);
+    busy(false);
+    toast('No se pudo importar el evento: ' + (e && e.name === 'QuotaExceededError' ? 'no hay espacio en el teléfono' : (e && e.message) || e));
+  }
+}
 function bindProfiles() {
   renderProfiles();
+  $('eventFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importEventFile(f); };
   $('profileSel').onchange = () => {
     const name = $('profileSel').value;
     $('btnProfileDel').disabled = !name;

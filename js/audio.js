@@ -36,6 +36,11 @@ export function waveformPeaks(buffer, n = 300) {
   return out;
 }
 
+// Desde dónde empezar para que la canción cubra `need` segundos (como mucho, el punto elegido).
+export function fitStart(start, songSeconds, need) {
+  return Math.max(0, Math.min(+start || 0, Math.max(0, songSeconds - need)));
+}
+
 // Devuelve un AudioBuffer estéreo de exactamente `duration` segundos a `sampleRate`.
 export async function buildMusicBuffer(decoded, { start = 0, duration, fadeIn = true, fadeOut = true, sampleRate = 48000 }) {
   const frames = Math.max(1, Math.round(duration * sampleRate));
@@ -51,8 +56,10 @@ export async function buildMusicBuffer(decoded, { start = 0, duration, fadeIn = 
     gain.gain.linearRampToValueAtTime(0, duration);
   }
   src.connect(gain).connect(oc.destination);
-  const off = Math.max(0, Math.min(start, Math.max(0, decoded.duration - 0.05)));
-  src.start(0, off, duration);
+  // El video nunca se queda sin música: si desde el punto elegido no alcanza la canción, se empieza antes; y si la
+  // canción entera es más corta que el video, se repite. Si sobra canción, se corta justo donde termina el video.
+  const off = fitStart(start, decoded.duration, duration);
+  if (decoded.duration < duration) { src.loop = true; src.start(0, off); src.stop(duration); } else src.start(0, off, duration);
   const out = await oc.startRendering();
   normalizeLoudness(out);
   return out;
@@ -226,7 +233,9 @@ export async function preparePassthrough(blob, { start = 0, duration }) {
       codec,
       async run(source) {
         const sink = new EncodedPacketSink(track);
-        let p = await sink.getKeyPacket(start) || await sink.getFirstPacket();
+        let total = 0;
+        try { total = await track.computeDuration(); } catch (e) { /* */ }
+        let p = await sink.getKeyPacket(total ? fitStart(start, total, duration) : start) || await sink.getFirstPacket();
         const t0 = p ? p.timestamp : 0;
         while (p && p.timestamp - t0 < duration) {
           await source.add(new EncodedPacket(p.data, 'key', p.timestamp - t0, p.duration, p.sequenceNumber), { decoderConfig });

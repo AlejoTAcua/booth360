@@ -8,7 +8,7 @@ import { expandTimeline, outputSize } from './settings.js';
 import { Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, hasOverlay } from './overlay.js';
 import { pickVideoCodec } from './capture.js';
-import { buildMusicBuffer, decodeAudio, encodeAacInto, preparePassthrough, aacSupported } from './audio.js';
+import { buildMusicBuffer, fitStart, decodeAudio, encodeAacInto, preparePassthrough, aacSupported } from './audio.js';
 import { detectBeats } from './beats.js';
 
 export class FrameSource {
@@ -201,7 +201,9 @@ export async function renderVideo(opts) {
     try {
       decodedMusic = await decodeAudio(music.blob);
       const nominal = buildPlan(settings.timeline, src.fps, src.count, outFps).plan.length / outFps;
-      const found = detectBeats(decodedMusic, music.start || 0, nominal + 3);
+      // (el mismo punto de inicio que va a usar el audio si la canción no alcanza desde el elegido)
+      const endSecs = endCard && endCard.image ? Math.max(0.5, +endCard.seconds || 2) : 0;
+      const found = detectBeats(decodedMusic, fitStart(music.start, decodedMusic.duration, nominal + endSecs), nominal + 3);
       if (found && found.beats.length >= 2) {
         const r = snapToBeats(settings.timeline, src.fps, src.count, outFps, found.beats);
         if (r.snapped) { counts = r.counts; beatInfo = { bpm: found.bpm, snapped: r.snapped, beats: found.beats }; }

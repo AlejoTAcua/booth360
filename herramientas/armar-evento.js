@@ -1,18 +1,19 @@
 // Arma un evento para importar en Booth 360 (Inicio → "Importar un evento armado"): un archivo .evento360 con la
 // configuración del evento y sus canciones ya cortadas desde la parte más fuerte.
-//   node herramientas\armar-evento.js "Matiné" "G:\MiFotocabina\Musica 360" [segundos de cada canción, 60]
+//   node herramientas\armar-evento.js "Matiné" "G:\MiFotocabina\Musica 360" [segundos de cada canción, 35]
 // Lee los MP3/M4A/WAV de la carpeta, busca el tramo con más energía de cada uno (lejos del final, para que la canción
 // no se termine en medio del video), lo corta, empareja el volumen (-14 LUFS) y deja "<carpeta>\<nombre>.evento360".
 // Las canciones NO van en la app publicada: el archivo se pasa al teléfono (WhatsApp, Drive, cable) y se importa ahí.
+// Los mismos cortes quedan sueltos en "<carpeta>Cortos" (MP3), para usarlos en otro programa.
+// Si el video sale más largo que la canción, la app la repite; si sale más corto, la corta donde termina el video.
 // Necesita ffmpeg en el PATH.
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 
 const [name, dir, secsArg] = process.argv.slice(2);
 if (!name || !dir) { console.log('uso: node herramientas/armar-evento.js "Nombre del evento" "carpeta con las canciones" [segundos]'); process.exit(1); }
-const SECS = Math.max(15, Number(secsArg) || 60);
+const SECS = Math.max(15, Number(secsArg) || 35);
 const SR = 11025, HOP = 0.1;
 
 // Nombre prolijo a partir del archivo: sin "(Official Video)", "[Official Music Video]", "(Letra)"...
@@ -50,20 +51,21 @@ function hookStart(file) {
   return { start: Math.max(0, bj * HOP - 0.05), dur };
 }
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'evento360-'));
+const tmp = path.join(dir, 'Cortos');
+fs.rmSync(tmp, { recursive: true, force: true });
+fs.mkdirSync(tmp, { recursive: true });
 const tracks = [];
 for (const f of fs.readdirSync(dir).filter((x) => /\.(mp3|m4a|aac|wav|ogg|flac)$/i.test(x))) {
   const src = path.join(dir, f);
   const { start, dur } = hookStart(src);
   const len = Math.min(SECS, dur - start);
-  const out = path.join(tmp, `${tracks.length}.mp3`);
+  const out = path.join(tmp, `${clean(f).replace(/[\/:*?"<>|]/g, '')} (${Math.round(len)} s).mp3`);
   execFileSync('ffmpeg', ['-v', 'error', '-y', '-ss', start.toFixed(2), '-t', len.toFixed(2), '-i', src,
     '-af', `loudnorm=I=-14:TP=-2:LRA=11,afade=t=in:d=0.15,afade=t=out:st=${(len - 2).toFixed(2)}:d=2`,
     '-ar', '48000', '-b:a', '160k', '-map_metadata', '-1', out]);
   tracks.push({ name: clean(f), start: 0, duration: +len.toFixed(2), mime: 'audio/mpeg', data: fs.readFileSync(out).toString('base64') });
   console.log(`${clean(f)}: desde ${Math.floor(start / 60)}:${String(Math.floor(start % 60)).padStart(2, '0')}, ${len.toFixed(0)} s`);
 }
-fs.rmSync(tmp, { recursive: true, force: true });
 if (!tracks.length) { console.log('No hay canciones en ' + dir); process.exit(1); }
 
 const pkg = {

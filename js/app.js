@@ -377,6 +377,8 @@ async function pickMusic() {
 }
 
 async function addMusicFiles(files) {
+  const ev = files.find((f) => /\.evento360$/i.test(f.name));
+  if (ev) return importEventFile(ev); // (si eligen acá el archivo del evento, se importa igual)
   for (const f of files) {
     busy(`Analizando ${f.name}…`);
     let duration = 0;

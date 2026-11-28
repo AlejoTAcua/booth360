@@ -49,7 +49,7 @@
     <div class="field profiles">
       <span>Perfil del evento (guarda texto, imágenes, música, velocidades y efectos)</span>
       <div class="row prow"><select id="profileSel"></select><button id="btnProfileSave" class="btn small">Guardar</button><button id="btnProfileDel" class="btn small danger">Borrar</button></div>
-      <label class="btn file small">📦 Importar un evento armado (archivo .evento360)<input type="file" id="eventFile" accept=".evento360,.json,application/json,application/octet-stream" hidden></label>
+      <label class="btn file small">📦 Importar un evento armado (archivo .evento360)<input type="file" id="eventFile" hidden></label>
     </div>
     <div id="supportWarn" class="warn hidden"></div>
     <p class="muted small" id="homeHint">Consejo: agregá esta página a la pantalla de inicio (Compartir → “Agregar a inicio”) para usarla como app a pantalla completa.</p>
@@ -169,7 +169,7 @@
     <details class="card" id="sec-music">
       <summary>5. Música</summary>
       <p class="muted small">Agregá canciones completas: la app usa solo el tramo que marques, con la duración exacta del video final.</p>
-      <label class="btn file primary">＋ Agregar canción (MP3 o M4A, desde Archivos)<input type="file" id="musicFile" accept="audio/*" multiple hidden></label>
+      <label class="btn file primary">＋ Agregar canción (MP3 o M4A, desde Archivos)<input type="file" id="musicFile" multiple hidden></label>
       <div id="musicList"></div>
       <div class="chips" id="musicModeChips"></div>
       <label class="switch"><input type="checkbox" id="musicBeat"><span>Cambios de velocidad al ritmo de la música (busca el pulso de la canción y corre un poco cada cambio para que caiga sobre un golpe)</span></label>

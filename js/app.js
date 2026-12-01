@@ -898,32 +898,70 @@ let galleryUrls = [];
 let galleryVids = [];
 let selecting = false;
 const selected = new Set();
+// Videos ya compartidos (se recuerda aunque la app se cierre): así se sabe cuáles faltan subir.
+const SHARED_KEY = 'booth360.shared.v1';
+const sharedIds = new Set((() => { try { return JSON.parse(localStorage.getItem(SHARED_KEY) || '[]'); } catch (e) { return []; } })());
+const saveShared = () => { try { localStorage.setItem(SHARED_KEY, JSON.stringify([...sharedIds])); } catch (e) { /* */ } };
+// El iPhone cierra la app si se le pasan muchos videos de una: se comparten en tandas chicas, un toque por tanda.
+const BATCH_MAX = 5, BATCH_BYTES = 60 * 1048576;
+let batches = [], batchAt = 0;
+function makeBatches(vids) {
+  const out = []; let cur = [], bytes = 0;
+  for (const v of vids) {
+    if (cur.length && (cur.length >= BATCH_MAX || bytes + (v.size || 0) > BATCH_BYTES)) { out.push(cur); cur = []; bytes = 0; }
+    cur.push(v); bytes += v.size || 0;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
 function updateSelBar() {
+  const pending = galleryVids.filter((v) => !sharedIds.has(v.id));
   $('galSelBar').classList.toggle('hidden', !selecting);
   $('btnGalSelect').classList.toggle('hidden', selecting || !galleryVids.length);
-  $('btnGalShare').textContent = selected.size ? `Compartir ${selected.size} video(s)` : 'Elegí los videos';
-  $('btnGalShare').disabled = !selected.size;
-  $('btnGalAll').textContent = selected.size === galleryVids.length ? 'Ninguno' : 'Todos';
-  document.querySelectorAll('#galleryList .gitem').forEach((el) => el.classList.toggle('sel', selecting && selected.has(el.dataset.id)));
+  const inBatches = batches.length > 0;
+  $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length} videos)`
+    : selected.size ? `Compartir ${selected.size} video(s)` : 'Elegí los videos';
+  $('btnGalShare').disabled = !inBatches && !selected.size;
+  $('btnGalAll').classList.toggle('hidden', inBatches);
+  $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < galleryVids.length ? 'Los que faltan' : 'Todos';
+  document.querySelectorAll('#galleryList .gitem').forEach((el) => {
+    el.classList.toggle('sel', selecting && selected.has(el.dataset.id));
+    el.classList.toggle('shared', sharedIds.has(el.dataset.id));
+  });
 }
-function setSelecting(on) { selecting = on; selected.clear(); updateSelBar(); }
-// Comparte varios videos de una vez: en el iPhone se elige "Guardar en Archivos" o Drive y van todos juntos.
+function setSelecting(on) { selecting = on; selected.clear(); batches = []; batchAt = 0; updateSelBar(); }
+function selectAllOrNone() {
+  if (selected.size) { selected.clear(); updateSelBar(); return; }
+  const pending = galleryVids.filter((v) => !sharedIds.has(v.id));
+  (pending.length ? pending : galleryVids).forEach((v) => selected.add(v.id));
+  updateSelBar();
+}
+// Comparte los elegidos: en el iPhone se elige Drive o "Guardar en Archivos". Si son muchos, van en tandas.
 async function shareSelected() {
-  const vids = galleryVids.filter((v) => selected.has(v.id));
-  if (!vids.length) return;
+  if (!batches.length) {
+    const vids = galleryVids.filter((v) => selected.has(v.id));
+    if (!vids.length) return;
+    batches = makeBatches(vids); batchAt = 0;
+  }
+  const vids = batches[batchAt];
   const files = vids.map((v) => new File([v.blob], v.name + '.mp4', { type: 'video/mp4' }));
-  if (navigator.canShare && navigator.canShare({ files })) {
-    try { await navigator.share({ files }); toast(`${files.length} video(s) compartidos. Siguen guardados en la galería.`, 4000); setSelecting(false); } catch (e) {
-      if (e.name !== 'AbortError') { console.warn(e); toast('No se pudieron compartir tantos juntos: probá con menos videos por vez.', 6000); }
+  if (navigator.share) {
+    if (navigator.canShare && !navigator.canShare({ files })) { toast('Este teléfono no deja compartir estos videos juntos: abrilos de a uno y usá Compartir.', 6000); updateSelBar(); return; }
+    try { await navigator.share({ files }); } catch (e) {
+      updateSelBar();
+      if (e.name !== 'AbortError') { console.warn(e); toast('No se pudo compartir esta tanda. Tocá de nuevo para reintentar.', 6000); }
+      return;
     }
-    return;
+  } else {
+    for (const f of files) { // (en la computadora: se descargan uno por uno)
+      const u = URL.createObjectURL(f); const l = document.createElement('a'); l.href = u; l.download = f.name; document.body.appendChild(l); l.click(); l.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 60000);
+      await new Promise((r) => setTimeout(r, 400));
+    }
   }
-  for (const f of files) { // (en la computadora: se descargan uno por uno)
-    const u = URL.createObjectURL(f); const l = document.createElement('a'); l.href = u; l.download = f.name; document.body.appendChild(l); l.click(); l.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 60000);
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  setSelecting(false);
+  vids.forEach((v) => { sharedIds.add(v.id); selected.delete(v.id); }); saveShared();
+  batchAt++;
+  if (batchAt >= batches.length) { toast('Listo: se compartieron todos. Siguen guardados en la galería.', 5000); setSelecting(false); } else { toast(`Tanda ${batchAt} lista. Tocá el botón para la siguiente.`, 4000); updateSelBar(); }
 }
 function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
@@ -945,7 +983,7 @@ async function renderGallery() {
     const url = URL.createObjectURL(v.blob); galleryUrls.push(url);
     el.querySelector('video').src = url + '#t=0.1'; // (el iPhone muestra la primera imagen solo si se le pide un momento del video)
     el.onclick = () => {
-      if (selecting) { selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
+      if (selecting) { if (batches.length) return; selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
       state.viewing.id = v.id;
@@ -989,9 +1027,9 @@ async function init() {
   $('btnGallery').onclick = () => { renderGallery(); show('screen-gallery'); };
   $('btnGalSelect').onclick = () => setSelecting(true);
   $('btnGalDone').onclick = () => setSelecting(false);
-  $('btnGalAll').onclick = () => { const all = selected.size === galleryVids.length; selected.clear(); if (!all) galleryVids.forEach((v) => selected.add(v.id)); updateSelBar(); };
+  $('btnGalAll').onclick = selectAllOrNone;
   $('btnGalShare').onclick = shareSelected;
-  $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
+  $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); batches = []; releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
   const workBusy = () => recording || !!state.abort;
   $('btnRecBack').onclick = () => { if (workBusy()) return toast('Esperá a que termine'); stopCamera(); show('screen-home'); renderSummary(); };
   $('btnShutter').onclick = startCountdownAndRecord;

@@ -68,6 +68,7 @@ Para probar en una computadora: `python3 -m http.server 8787` dentro de la carpe
 - Solidez: si el iPhone cierra la base de datos con la app en segundo plano, se reabre sola; la cámara no se abre dos
   veces con un doble toque; al grabar se usa el reloj de la cámara (menos cuadros dobles) y, si el codificador se
   atrasa, no se acumulan cuadros en la memoria.
+- **Compartir varios videos juntos**: en Galería, "Elegir varios para compartir o subir a Drive" → Todos (o los que quieras) → Compartir. En el iPhone se elige Drive o "Guardar en Archivos" y van todos de una vez. Los videos solo viven en el teléfono (no hay nube): compartirlos no los borra de la galería.
 - **La música siempre cubre el video y termina con él**: si desde el punto elegido no alcanza la canción, empieza
   antes; si la canción entera es más corta que el video, se repite; si sobra, se corta donde termina el video. Prueba:
   `testmusica-corta.js`.

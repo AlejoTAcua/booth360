@@ -895,23 +895,57 @@ async function preview() {
 
 // ---------- galería ----------
 let galleryUrls = [];
+let galleryVids = [];
+let selecting = false;
+const selected = new Set();
+function updateSelBar() {
+  $('galSelBar').classList.toggle('hidden', !selecting);
+  $('btnGalSelect').classList.toggle('hidden', selecting || !galleryVids.length);
+  $('btnGalShare').textContent = selected.size ? `Compartir ${selected.size} video(s)` : 'Elegí los videos';
+  $('btnGalShare').disabled = !selected.size;
+  $('btnGalAll').textContent = selected.size === galleryVids.length ? 'Ninguno' : 'Todos';
+  document.querySelectorAll('#galleryList .gitem').forEach((el) => el.classList.toggle('sel', selecting && selected.has(el.dataset.id)));
+}
+function setSelecting(on) { selecting = on; selected.clear(); updateSelBar(); }
+// Comparte varios videos de una vez: en el iPhone se elige "Guardar en Archivos" o Drive y van todos juntos.
+async function shareSelected() {
+  const vids = galleryVids.filter((v) => selected.has(v.id));
+  if (!vids.length) return;
+  const files = vids.map((v) => new File([v.blob], v.name + '.mp4', { type: 'video/mp4' }));
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); toast(`${files.length} video(s) compartidos. Siguen guardados en la galería.`, 4000); setSelecting(false); } catch (e) {
+      if (e.name !== 'AbortError') { console.warn(e); toast('No se pudieron compartir tantos juntos: probá con menos videos por vez.', 6000); }
+    }
+    return;
+  }
+  for (const f of files) { // (en la computadora: se descargan uno por uno)
+    const u = URL.createObjectURL(f); const l = document.createElement('a'); l.href = u; l.download = f.name; document.body.appendChild(l); l.click(); l.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  setSelecting(false);
+}
 function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
   releaseGallery();
   const list = $('galleryList'); list.innerHTML = '';
   const vids = (await db.all('videos')).sort((a, b) => b.created - a.created);
+  galleryVids = vids;
+  for (const id of [...selected]) if (!vids.some((v) => v.id === id)) selected.delete(id);
   const u = await db.usage();
   $('storageInfo').textContent = `${vids.length} video(s) · ${fmtBytes(vids.reduce((a, v) => a + (v.size || 0), 0))}${u ? ` · espacio usado por la app ${fmtBytes(u.usage || 0)}` : ''}${vids.length ? ' · tocá un video para verlo, compartirlo o borrarlo' : ''}`;
-  if (!vids.length) { list.innerHTML = '<p class="muted">Todavía no hay videos guardados. Los que grabes aparecen acá.</p>'; return; }
+  if (!vids.length) { list.innerHTML = '<p class="muted">Todavía no hay videos guardados. Los que grabes aparecen acá.</p>'; setSelecting(false); return; }
   for (const v of vids) {
     const el = document.createElement('button'); el.className = 'gitem';
     const d = new Date(v.created); const p2 = (n) => String(n).padStart(2, '0');
     el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'original' ? '<span class="tag">original</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtSec(v.duration || 0)}</span>`;
     el.title = v.name;
+    el.dataset.id = v.id;
     list.appendChild(el);
     const url = URL.createObjectURL(v.blob); galleryUrls.push(url);
     el.querySelector('video').src = url + '#t=0.1'; // (el iPhone muestra la primera imagen solo si se le pide un momento del video)
     el.onclick = () => {
+      if (selecting) { selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
       state.viewing.id = v.id;
@@ -919,6 +953,7 @@ async function renderGallery() {
       $('btnAgain').textContent = 'Volver a la galería';
     };
   }
+  updateSelBar();
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -952,7 +987,11 @@ async function init() {
   $('btnHomePreview').onclick = () => openSettings('sec-overlay');
   $('btnSettingsBack').onclick = () => { selectOverlayItem(null); show('screen-home'); renderSummary(); };
   $('btnGallery').onclick = () => { renderGallery(); show('screen-gallery'); };
-  $('btnGalleryBack').onclick = () => { releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
+  $('btnGalSelect').onclick = () => setSelecting(true);
+  $('btnGalDone').onclick = () => setSelecting(false);
+  $('btnGalAll').onclick = () => { const all = selected.size === galleryVids.length; selected.clear(); if (!all) galleryVids.forEach((v) => selected.add(v.id)); updateSelBar(); };
+  $('btnGalShare').onclick = shareSelected;
+  $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
   const workBusy = () => recording || !!state.abort;
   $('btnRecBack').onclick = () => { if (workBusy()) return toast('Esperá a que termine'); stopCamera(); show('screen-home'); renderSummary(); };
   $('btnShutter').onclick = startCountdownAndRecord;

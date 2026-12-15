@@ -651,6 +651,7 @@ function renderProfileOptions() {
   const sel = $('profileSel');
   sel.innerHTML = profileNames().map((n) => '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + '</option>').join('');
   sel.value = state.settings.profileName || '';
+  $('profileSelBox').classList.toggle('hidden', sel.options.length < 2); // (con un solo evento no hay nada que elegir)
 }
 function renderProfiles() { renderProfileOptions(); $('eventName').value = state.settings.profileName || ''; }
 function switchToProfile(name) {

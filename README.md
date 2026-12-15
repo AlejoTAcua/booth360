@@ -26,7 +26,7 @@ Para probar en una computadora: `python3 -m http.server 8787` dentro de la carpe
 
 ## Uso en el evento (lo que hace el personal)
 
-1. En el **inicio** elegí el **evento de hoy** (arriba). Debajo se ve cómo va a quedar el video.
+1. En el **inicio** se ve cómo va a quedar el video (no hay nada que elegir: el texto, el marco y lo demás se cambian en Preparar evento).
 2. **Grabar 360** → se abre la cámara. Tocá el botón redondo (**GRABAR**): aparece el cartel, la cuenta regresiva y graba los segundos preparados (15 de fábrica).
 3. La app edita el video al instante (se ve el avance en pantalla).
 4. En el resultado: **Compartir o guardar** (hoja de compartir del teléfono: “Guardar video”, WhatsApp, AirDrop), **Grabar otro** (vuelve a la cámara) o la **✕** (vuelve al inicio).

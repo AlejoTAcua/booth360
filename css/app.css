@@ -73,6 +73,7 @@ input[type=color] { width: 64px; height: 46px; border: 2px solid var(--sec-line)
 /* ---------- inicio ---------- */
 .content.home { display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
 .content.home > * { flex: none; margin: 0; }
+.homeevent { text-align: center; font-size: 22px; font-weight: 800; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .field.event > span { font-size: 15px; font-weight: 700; color: var(--text); }
 .field.event select { min-height: 58px; font-size: 20px; font-weight: 800; padding: 12px 14px; border-color: #fff; }
 .pvwrap { flex: 1 1 150px !important; min-height: 150px; max-height: 230px; display: flex; justify-content: center; }

@@ -17,42 +17,28 @@
 </head>
 <body>
 
-<!-- ============ INICIO ============ -->
+<!-- ============ INICIO (lo que usa el personal: elegir el evento, grabar, galería) ============ -->
 <section id="screen-home" class="screen active">
   <header class="top">
     <div class="brand"><h1>Booth <b>360</b></h1><small>JUALBE Cabinas</small></div>
-    <button class="icon" id="btnSettings" title="Configuración">⚙︎</button>
   </header>
-  <div class="content">
-    <div class="hero">
-      <button class="pv" id="btnHomePreview" title="Así va a quedar el video">
+  <div class="content home">
+    <label class="field event">
+      <span>Evento de hoy</span>
+      <select id="profileSel"></select>
+    </label>
+    <div class="pvwrap">
+      <div class="pv">
         <canvas id="homePreview" width="270" height="480"></canvas>
         <span>Así va a quedar</span>
-      </button>
-      <div class="heroside">
-        <label class="field">
-          <span>Nombre del evento</span>
-          <input id="eventName" type="text" placeholder="Ej: 15 de Dana">
-        </label>
-        <div id="summary" class="summary"></div>
       </div>
     </div>
-    <button id="btnGoRecord" class="btn primary big"><i>●</i> Grabar 360</button>
-    <div class="tiles">
-      <button class="tile" data-sec="sec-overlay"><em>✍️</em><b>Texto e imágenes</b><small id="tOverlay"></small></button>
-      <button class="tile" data-sec="sec-music"><em>🎵</em><b>Música</b><small id="tMusic"></small></button>
-      <button class="tile" data-sec="sec-speed"><em>⚡</em><b>Velocidades</b><small id="tSpeed"></small></button>
-      <button class="tile" data-sec="sec-fx"><em>✨</em><b>Efectos y filtro</b><small id="tFx"></small></button>
-      <button class="tile" id="btnGallery"><em>🎞️</em><b>Galería</b><small id="tGallery"></small></button>
-      <button class="tile" id="btnPreviewHome"><em>▶️</em><b>Probar la edición</b><small>con el último video</small></button>
-    </div>
-    <div class="field profiles">
-      <span>Perfil del evento (guarda texto, imágenes, música, velocidades y efectos)</span>
-      <div class="row prow"><select id="profileSel"></select><button id="btnProfileSave" class="btn small">Guardar</button><button id="btnProfileDel" class="btn small danger">Borrar</button></div>
-      <label class="btn file small">📦 Importar un evento armado (archivo .evento360)<input type="file" id="eventFile" hidden></label>
-    </div>
+    <div id="homeWarn" class="warn hidden"></div>
     <div id="supportWarn" class="warn hidden"></div>
-    <p class="muted small" id="homeHint">Consejo: agregá esta página a la pantalla de inicio (Compartir → “Agregar a inicio”) para usarla como app a pantalla completa.</p>
+    <button id="btnGoRecord" class="btn primary big"><i>●</i> Grabar 360</button>
+    <button id="btnGallery" class="btn tall">🎞️ Galería y compartir</button>
+    <button id="btnSettings" class="btn tertiary lock"><span>🔒 Preparar evento</span></button>
+    <p class="muted small center hidden" id="homeHint">Consejo: agregá esta página a la pantalla de inicio (Compartir → “Agregar a inicio”) para usarla a pantalla completa.</p>
   </div>
 </section>
 
@@ -61,149 +47,156 @@
   <video id="cam" autoplay playsinline muted></video>
   <canvas id="camOverlay" width="720" height="1280"></canvas>
   <canvas id="renderCanvas" class="hidden"></canvas>
+  <div class="scrim top"></div>
+  <div class="scrim bottom"></div>
   <div id="recOverlay">
     <div id="recCenter"></div>
     <div id="recBar"><div id="recBarFill"></div></div>
     <div id="recStatus"></div>
   </div>
-  <button class="icon floating tl" id="btnRecBack">✕</button>
-  <button class="icon floating tr" id="btnFlip" title="Cambiar cámara">⟲</button>
+  <button class="icon floating tl" id="btnRecBack" title="Salir">✕</button>
   <button class="floating motion-toggle" id="btnMotion" title="Empezar al girar la plataforma" hidden></button>
-  <div id="camInfo" class="floating bl small"></div>
   <button id="btnShutter" title="Grabar"></button>
+  <div id="shutterLabel">GRABAR</div>
 </section>
 
 <!-- ============ RESULTADO ============ -->
 <section id="screen-result" class="screen dark">
   <video id="resultVideo" controls playsinline loop></video>
-  <div id="resultInfo" class="small muted"></div>
+  <button class="icon floating tl" id="btnResultBack" title="Cerrar">✕</button>
+  <div id="resultInfo"></div>
   <div class="actions">
-    <button id="btnShare" class="btn primary">Guardar en Fotos / Compartir</button>
-    <button id="btnSaveOriginal" class="btn">Guardar original (comprimido)</button>
-    <button id="btnAgain" class="btn">Grabar otro</button>
-    <button id="btnResultDelete" class="btn danger hidden">Borrar este video</button>
-    <button id="btnResultBack" class="btn ghost">Volver</button>
+    <button id="btnShare" class="btn primary tall">Compartir o guardar</button>
+    <button id="btnAgain" class="btn tall">Grabar otro</button>
+    <button id="btnEditThis" class="btn tall hidden">✨ Editar este video</button>
+    <button id="btnResultDelete" class="btn danger small hidden">🗑 Borrar este video</button>
   </div>
 </section>
 
-<!-- ============ CONFIGURACIÓN ============ -->
+<!-- ============ PREPARAR EVENTO (lo usa el dueño antes de la fiesta) ============ -->
 <section id="screen-settings" class="screen">
   <header class="top">
-    <button class="icon" id="btnSettingsBack">‹</button>
-    <h1>Configuración</h1>
+    <button class="icon" id="btnSettingsBack" title="Volver">‹</button>
+    <h1>Preparar evento</h1>
     <span></span>
   </header>
   <div class="content">
+    <div class="testbar">
+      <button id="btnPreview" class="btn">▶ Probar cómo queda</button>
+      <label class="btn tertiary file">usar otro video<input type="file" id="testVideoFile" accept="video/*" hidden></label>
+    </div>
+    <div class="muted small" id="testVideoInfo"></div>
 
-    <details class="card" id="sec-speed">
-      <summary>1. Velocidades (línea de tiempo)</summary>
-      <div class="chips" id="presetChips"></div>
-      <div id="segments"></div>
-      <button id="btnAddSegment" class="btn small">+ Agregar tramo</button>
-      <label class="switch"><input type="checkbox" id="tlReverse"><span>Reverso: reproducir todo hacia adelante y luego hacia atrás</span></label>
-      <label class="switch"><input type="checkbox" id="tlSmooth"><span>Suavizar cámara lenta (mezcla entre cuadros)</span></label>
-      <div class="muted small" id="tlInfo"></div>
-    </details>
-
-    <details class="card" id="sec-test">
-      <summary>2. Video de prueba</summary>
-      <p class="muted small">Previsualizá cómo queda la edición con la última grabación o con un video que elijas de Archivos.</p>
-      <div class="row">
-        <button id="btnPreview" class="btn primary">Previsualizar</button>
-        <label class="btn file">Elegir video de prueba<input type="file" id="testVideoFile" accept="video/*" hidden></label>
-      </div>
-      <div class="muted small" id="testVideoInfo"></div>
-    </details>
-
-    <details class="card" id="sec-fx">
-      <summary>3. Efectos animados y filtro de color</summary>
-      <div class="chips" id="effectChips"></div>
-      <label class="field"><span>Intensidad</span><input type="range" id="fxIntensity" min="1" max="3" step="1"></label>
-      <div class="field"><span>Filtro de color (solo la imagen; el texto y los efectos no cambian)</span><div class="chips" id="lookChips"></div></div>
-      <label class="field"><span>Color (corazones)</span><input type="color" id="fxColor"></label>
+    <details class="card" id="sec-event">
+      <summary><b>Evento</b><small id="tEvent"></small></summary>
+      <label class="field"><span>Nombre del evento</span><input id="eventName" type="text" placeholder="Ej: 15 de Dana"></label>
+      <p class="muted small">Todo lo que cambies acá abajo se guarda solo en este evento. En el inicio se elige cuál usar.</p>
+      <button id="btnProfileSave" class="btn small wide">＋ Evento nuevo (copia de este)</button>
+      <label class="btn file small wide">📦 Traer un evento armado (archivo .evento360)<input type="file" id="eventFile" hidden></label>
+      <div class="dangerzone"><button id="btnProfileDel" class="btn small danger">🗑 Borrar este evento</button></div>
     </details>
 
     <details class="card" id="sec-overlay">
-      <summary>4. Texto e imágenes sobre el video</summary>
-      <p class="muted small">Podés usar todo junto: un texto, adornos (una corona, un corazón o una imagen tuya) y un marco de pantalla completa. Tocá algo en la vista previa para elegirlo y arrastralo adonde quieras; con dos dedos lo agrandás o achicás.</p>
+      <summary><b>Texto y marco</b><small id="tOverlay"></small></summary>
+      <p class="muted small">Tocá algo en la imagen para elegirlo y arrastralo adonde quieras; con dos dedos lo agrandás o achicás.</p>
       <canvas id="ovPreview" width="360" height="640"></canvas>
       <div id="ovSel" class="selbox hidden">
         <b id="ovSelName"></b>
         <label class="field"><span>Tamaño</span><input type="range" id="ovSelSize" min="5" max="100" step="1"></label>
-        <button id="ovSelDel" class="btn small danger">Quitar este adorno</button>
+        <button id="ovSelDel" class="btn small danger">🗑 Quitar este adorno</button>
       </div>
 
       <h3>Texto</h3>
-      <label class="switch"><input type="checkbox" id="ovTextOn"><span>Mostrar un texto</span></label>
+      <label class="field"><span>Texto (si lo dejás vacío no sale ninguno; podés usar varias líneas)</span><textarea id="ovText" rows="2"></textarea></label>
       <div id="overlayText">
-        <label class="field"><span>Texto (podés usar varias líneas)</span><textarea id="ovText" rows="2"></textarea></label>
-        <div class="field"><span>Letra</span><div class="chips fonts" id="ovFontChips"></div><select id="ovFont" hidden></select></div>
+        <div class="field"><span>Letra</span><div class="chips fonts" id="ovFontChips"></div></div>
         <label class="field"><span>Tamaño</span><input type="range" id="ovSize" min="40" max="260" step="2"></label>
-        <div class="field"><span>Color</span><div class="chips colors" id="ovColorChips"></div><input type="color" id="ovColor"></div>
-        <label class="switch"><input type="checkbox" id="ovShadow"><span>Sombra</span></label>
-        <label class="switch"><input type="checkbox" id="ovStroke"><span>Borde oscuro</span></label>
+        <div class="field"><span>Color</span><div class="chips colors" id="ovColorChips"></div><input type="color" id="ovColor" class="hidden"></div>
+        <div class="field"><span>Resalte (para que se lea sobre cualquier fondo)</span><div class="chips" id="ovHlChips"></div></div>
       </div>
 
       <h3>Adornos</h3>
       <p class="muted small">Tocá uno para sumarlo al video. Podés poner varios.</p>
       <div class="chips stickers" id="stickerChips"></div>
-      <label class="btn file small">🖼️ Agregar una imagen mía (PNG sin fondo)<input type="file" id="stickerFile" accept="image/png,image/webp,image/jpeg" hidden></label>
+      <label class="btn file small wide">🖼️ Agregar una imagen mía (PNG sin fondo)<input type="file" id="stickerFile" accept="image/png,image/webp,image/jpeg" hidden></label>
 
       <h3>Marco de pantalla completa</h3>
       <p class="muted small">Tu diseño de Canva en PNG sin fondo (720×1280 o 1080×1920). Va por debajo del texto y los adornos.</p>
-      <label class="switch"><input type="checkbox" id="ovImageOn"><span>Mostrar el marco</span></label>
-      <div id="overlayImage">
-        <label class="btn file small">Elegir el PNG del marco<input type="file" id="ovImageFile" accept="image/png,image/webp" hidden></label>
-        <div class="muted small" id="ovImageInfo"></div>
+      <div class="state" id="ovImageInfo"></div>
+      <div class="row">
+        <label class="btn file small">Elegir marco<input type="file" id="ovImageFile" accept="image/png,image/webp" hidden></label>
+        <button id="btnImageDel" class="btn small danger hidden">🗑 Quitar marco</button>
       </div>
 
-      <h3>Placa final</h3>
-      <div class="endcard">
-        <label class="switch"><input type="checkbox" id="ecOn"><span>Placa final al terminar el video (tu logo o la marca del evento)</span></label>
-        <label class="btn file">Elegir imagen de la placa final (PNG o JPG, vertical)<input type="file" id="ecFile" accept="image/png,image/jpeg,image/webp" hidden></label>
-        <div class="muted small" id="ecInfo"></div>
-        <label class="field"><span>Duración de la placa final (segundos)</span><input type="range" id="ecSeconds" min="1" max="4" step="0.5"></label>
+      <h3>Cierre con tu logo</h3>
+      <p class="muted small">Una imagen vertical (PNG o JPG) que aparece 2 segundos al final del video.</p>
+      <div class="state" id="ecInfo"></div>
+      <div class="row">
+        <label class="btn file small">Elegir imagen<input type="file" id="ecFile" accept="image/png,image/jpeg,image/webp" hidden></label>
+        <button id="btnEcDel" class="btn small danger hidden">🗑 Quitar cierre</button>
       </div>
     </details>
 
     <details class="card" id="sec-music">
-      <summary>5. Música</summary>
-      <p class="muted small">Agregá canciones completas: la app usa solo el tramo que marques, con la duración exacta del video final.</p>
-      <label class="btn file primary">＋ Agregar canción (MP3 o M4A, desde Archivos)<input type="file" id="musicFile" multiple hidden></label>
+      <summary><b>Música</b><small id="tMusic"></small></summary>
+      <p class="muted small">Agregá canciones completas. La app le busca a cada una hasta 4 puntos fuertes (el estribillo, donde entra el ritmo…) y cada video usa uno distinto al azar: con 5 canciones tenés unas 20 opciones. Tocá un punto para escucharlo (▶) o moverlo sobre la onda.</p>
+      <label class="btn file wide">＋ Agregar canción (MP3 o M4A, desde Archivos)<input type="file" id="musicFile" multiple hidden></label>
       <div id="musicList"></div>
-      <div class="chips" id="musicModeChips"></div>
-      <label class="switch"><input type="checkbox" id="musicBeat"><span>Cambios de velocidad al ritmo de la música (busca el pulso de la canción y corre un poco cada cambio para que caiga sobre un golpe)</span></label>
-      <label class="switch"><input type="checkbox" id="musicFadeIn"><span>Entrada suave</span></label>
-      <label class="switch"><input type="checkbox" id="musicFadeOut"><span>Bajar el volumen al final</span></label>
+      <label class="switch"><input type="checkbox" id="musicBeat"><span>Cambios de velocidad al ritmo de la música</span></label>
+    </details>
+
+    <details class="card" id="sec-speed">
+      <summary><b>Duración y velocidades</b><small id="tSpeed"></small></summary>
+      <label class="field"><span>Cuánto graba (segundos)</span><input type="range" id="capSeconds" min="5" max="30" step="1"></label>
+      <div class="field"><span>Estilo del video</span><div class="chips" id="presetChips"></div></div>
+      <div id="tlEditor" class="hidden">
+        <div id="segments"></div>
+        <button id="btnAddSegment" class="btn small">＋ Agregar otra parte</button>
+        <label class="switch"><input type="checkbox" id="tlReverse"><span>Ida y vuelta: al terminar, vuelve todo hacia atrás</span></label>
+      </div>
+      <div class="state" id="tlInfo"></div>
+      <div class="tlbar" id="tlBar"></div>
+      <div class="tllegend"><span><i style="background:#ffb347"></i>rápido</span><span><i style="background:#d5d5e0"></i>normal</span><span><i style="background:#7fd8ff"></i>lento</span><span><i style="background:#b79cff"></i>pausa</span></div>
+      <p class="muted small">La barra muestra cómo queda el video final. Para verlo de verdad, tocá “Probar cómo queda” arriba.</p>
+    </details>
+
+    <details class="card" id="sec-fx">
+      <summary><b>Efectos y color</b><small id="tFx"></small></summary>
+      <div class="field"><span>Efecto animado</span><div class="chips" id="effectChips"></div></div>
+      <div class="field" id="fxIntensityBox"><span>Cantidad</span><div class="chips" id="fxIntensityChips"></div></div>
+      <label class="field" id="fxColorBox"><span>Color de los corazones</span><input type="color" id="fxColor"></label>
+      <div class="field"><span>Color de la imagen (el texto y los efectos no cambian)</span><div class="chips" id="lookChips"></div></div>
     </details>
 
     <details class="card" id="sec-capture">
-      <summary>6. Grabación y salida</summary>
-      <label class="field"><span>Duración de la grabación (segundos)</span><input type="range" id="capSeconds" min="5" max="30" step="1"></label>
-      <label class="field"><span>Cuenta regresiva antes de grabar</span><input type="range" id="capCountdown" min="0" max="10" step="1"></label>
-      <label class="field"><span>Texto antes de grabar</span><input type="text" id="capReady"></label>
-      <label class="switch"><input type="checkbox" id="capMotion"><span>Empezar a grabar al girar la plataforma (usa los sensores del iPhone)</span></label>
-      <label class="field" id="capMotionSensBox"><span>Sensibilidad del giro</span>
-        <select id="capMotionSens"><option value="baja">Baja (giro rápido)</option><option value="media">Media</option><option value="alta">Alta (giro lento)</option></select></label>
-      <p class="small muted">Si el sensor arranca solo o no arranca, apagalo acá o con el botón 🔄 de la pantalla de grabar: el botón rojo sigue funcionando siempre.
-        Control Bluetooth: un control tipo teclado o de presentaciones (Enter, espacio, flechas o Página arriba/abajo) empieza la grabación, y si lo apretás mientras graba, la corta antes.</p>
-      <label class="field"><span>Cuadros por segundo de cámara</span>
-        <select id="capFps"><option value="30">30 fps</option><option value="60">60 fps (si el iPhone lo permite)</option></select></label>
-      <label class="field"><span>Resolución de cámara</span>
-        <select id="capRes"><option value="720">720p (recomendado)</option><option value="1080">1080p</option></select></label>
-      <label class="field"><span>Resolución del video final</span>
-        <select id="outRes"><option value="720">720×1280</option><option value="1080">1080×1920</option></select></label>
-      <p class="small muted">Elegí la misma resolución que la cámara: 1080 desde una cámara en 720p solo agranda la imagen (sale más blanda y pesa más).</p>
-      <label class="field"><span>Calidad del video final (Mbps)</span><input type="range" id="outMbps" min="2" max="12" step="1"></label>
-      <label class="switch"><input type="checkbox" id="outSaveGallery"><span>Guardar el video editado en la galería de la app</span></label>
-      <label class="switch"><input type="checkbox" id="outSaveOriginal"><span>Guardar también el original comprimido en la galería</span></label>
-      <label class="field"><span>Calidad del original comprimido (Mbps)</span><input type="range" id="outOrigMbps" min="1" max="8" step="1"></label>
-      <label class="switch"><input type="checkbox" id="outAutoShare"><span>Abrir “Compartir” automáticamente al terminar</span></label>
+      <summary><b>Arranque</b><small id="tStart"></small></summary>
+      <label class="field"><span>Cuenta regresiva antes de grabar (segundos)</span><input type="range" id="capCountdown" min="0" max="10" step="1"></label>
+      <label class="field"><span>Cartel antes de la cuenta</span><input type="text" id="capReady"></label>
+      <label class="switch"><input type="checkbox" id="capMotion"><span>Empezar a grabar sola cuando gira la plataforma</span></label>
+      <label class="field hidden" id="capMotionSensBox"><span>Qué tan fácil arranca</span>
+        <select id="capMotionSens"><option value="baja">Solo con giro rápido</option><option value="media">Normal</option><option value="alta">Con giro lento</option></select></label>
+      <p class="small muted">El botón de grabar funciona siempre. Con el giro prendido aparece un botón en la cámara para pausarlo si arranca sola.
+        Control Bluetooth: un control de presentaciones o tipo teclado empieza la grabación, y si lo apretás mientras graba, la corta antes.</p>
     </details>
 
     <details class="card" id="sec-device">
-      <summary>Estado del dispositivo</summary>
+      <summary><b>Este teléfono (avanzado)</b><small id="tDevice"></small></summary>
+      <p class="muted small">Esto queda guardado en este teléfono y no cambia al elegir otro evento.</p>
+      <div class="field"><span>Calidad del video</span><div class="chips" id="qualityChips"></div></div>
+      <div class="field"><span>Cámara</span><div class="chips" id="facingChips"></div></div>
+      <label class="switch"><input type="checkbox" id="capFps60"><span>Cámara lenta más fluida (si el teléfono puede)</span></label>
+      <label class="switch"><input type="checkbox" id="outAutoShare"><span>Abrir “Compartir” sola al terminar cada video</span></label>
+      <h3>Para cuidar la batería</h3>
+      <div class="field"><span>Cerrar el video del resultado solo, si nadie toca nada</span><div class="chips" id="resultSecChips"></div></div>
+      <div class="field"><span>Oscurecer y trabar la pantalla si no se usa la app (se destraba deslizando)</span><div class="chips" id="idleSecChips"></div></div>
+      <h3>Liberar espacio</h3>
+      <p class="muted small">Cada video queda guardado dos veces (editado y sin editar). Los editados que todavía no se compartieron no se tocan.</p>
+      <button id="btnCleanShared" class="btn small danger">🗑 Borrar los videos ya compartidos</button>
+      <div style="height:24px"></div>
+      <button id="btnCleanOriginals" class="btn small danger">🗑 Borrar los videos sin editar</button>
+      <h3>Estado del teléfono</h3>
       <div id="deviceInfo" class="small"></div>
+      <div id="camInfo" class="small"></div>
     </details>
   </div>
 </section>
@@ -211,24 +204,35 @@
 <!-- ============ GALERÍA ============ -->
 <section id="screen-gallery" class="screen">
   <header class="top">
-    <button class="icon" id="btnGalleryBack">‹</button>
+    <button class="icon" id="btnGalleryBack" title="Volver">‹</button>
     <h1>Galería</h1>
     <span></span>
   </header>
   <div class="content">
-    <div id="storageInfo" class="muted small"></div>
-    <button class="btn small hidden" id="btnGalSelect">☑️ Elegir varios para compartir o subir a Drive</button>
-    <div id="galSelBar" class="row hidden">
-      <button class="btn small ghost" id="btnGalAll">Todos</button>
-      <button class="btn small primary" id="btnGalShare" disabled>Elegí los videos</button>
-      <button class="btn small ghost" id="btnGalDone">Cancelar</button>
-    </div>
+    <div id="storageInfo" class="state"></div>
+    <p class="muted small" id="galHelp">Tocá un video para verlo y compartirlo. Para mandar muchos juntos (AirDrop, WhatsApp o Drive) usá “Compartir varios”.</p>
+    <div class="chips hidden" id="galKindChips"></div>
+    <button class="btn wide hidden" id="btnGalSelect">Compartir varios</button>
     <div id="galleryList" class="ggrid"></div>
+    <label class="btn tertiary file wide" style="margin-top:20px">＋ Editar un video que tengo en el teléfono<input type="file" id="editFile" accept="video/*" hidden></label>
+  </div>
+  <div id="galSelBar" class="selbar hidden">
+    <button class="btn small" id="btnGalAll">Todos</button>
+    <button class="btn small tertiary" id="btnGalDone">Cancelar</button>
+    <button class="btn primary tall" id="btnGalShare" disabled>Elegí los videos</button>
   </div>
 </section>
 
+<!-- Pantalla en descanso: oscura y trabada hasta deslizar (no bloquea el teléfono, solo la app) -->
+<div id="idle" class="hidden">
+  <div class="idlebox">
+    <div class="idlelock">🔒</div>
+    <div class="idlename" id="idleName"></div>
+    <div class="slide" id="idleSlide"><div class="knob" id="idleKnob">›</div><span>Deslizá para seguir</span></div>
+  </div>
+</div>
 <div id="toast" class="hidden"></div>
-<div id="busy" class="hidden"><div class="box"><div id="busyText">Procesando…</div><div class="bar"><div id="busyFill"></div></div><button id="btnBusyCancel" class="btn small ghost hidden">Cancelar</button></div></div>
+<div id="busy" class="hidden"><div class="box"><div id="busyText">Procesando…</div><div class="bar"><div id="busyFill"></div></div><button id="btnBusyCancel" class="btn small hidden">Cancelar</button></div></div>
 
 <script type="module" src="js/app.js"></script>
 </body>

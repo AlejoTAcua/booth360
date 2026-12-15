@@ -1,10 +1,11 @@
 import { db } from './db.js';
-import { loadSettings, saveSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
+import { loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
 import { support, openCamera, closeCamera, cameraSettings, recordClip } from './capture.js';
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
 import { decodeAudio, waveformPeaks, audioContext } from './audio.js';
+import { findHighlights } from './highlights.js';
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -40,35 +41,42 @@ function busy(text, progress = null, cancellable = false) {
 }
 function fmtSec(s) { return `${(Math.round(s * 10) / 10).toFixed(1)} s`; }
 function fmtBytes(b) { return b > 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} KB`; }
-function save() { saveSettings(state.settings); renderSummary(); }
+function save() { saveSettings(state.settings); syncProfile(); renderSummary(); }
 function clipSeconds() { return state.lastClip ? state.lastClip.seconds : state.settings.capture.seconds; }
 
 // ---------- inicio ----------
+function passKind(p) { return p.speed > 1.01 ? 'fast' : p.speed < 0.99 ? 'slow' : 'norm'; }
+// Lo que dice cada sección de "Preparar evento" en su título, y el aviso del inicio si falta la música.
 function renderSummary() {
   const s = state.settings;
   const fx = EFFECTS.find(e => e.id === s.effects.type);
   const dur = finalDuration(s.timeline, s.capture.seconds);
-  const passes = expandTimeline(s.timeline).map(p => `${p.speed}x${p.dir === 'rev' ? '↩' : ''}${p.hold ? ` ⏸${p.hold}s` : ''}`).join(' · ');
   const look = LOOKS.find((l) => l.id === (s.look || 'none'));
   const musicOn = state.tracks.filter(t => t.enabled !== false).length;
   const parts = overlayParts(s.overlay);
   const ovList = [];
-  if (parts.text && (s.overlay.text || '').trim()) ovList.push(`“${escapeHtml((s.overlay.text || '').split('\n')[0])}”`);
-  if (parts.stickers.length) ovList.push(parts.stickers.length === 1 ? '1 adorno' : `${parts.stickers.length} adornos`);
+  if (parts.text && (s.overlay.text || '').trim()) ovList.push('“' + (s.overlay.text || '').split('\n')[0] + '”');
+  if (parts.stickers.length) ovList.push(parts.stickers.length === 1 ? '1 adorno' : parts.stickers.length + ' adornos');
   if (parts.image && s.overlay.imageId) ovList.push('marco');
-  const ov = ovList.join(' + ') || 'nada';
+  if (s.endCard.enabled && s.endCard.imageId) ovList.push('cierre con logo');
   const preset = PRESETS.find((p) => p.id === s.timeline.preset);
-  $('summary').innerHTML = `
-    <div><b>Graba</b> ${s.capture.seconds} s · <b>video</b> de ~${fmtSec(dur)}${dur > 30 ? ' <span class="warnText">· largo: tarda más en editarse (ideal 15–25 s)</span>' : ''}</div>
-    <div><b>Velocidades:</b> ${passes}${s.timeline.smooth ? ' · suavizado' : ''}</div>
-    <div><b>Efecto:</b> ${fx ? fx.name : '-'} · <b>Filtro:</b> ${look ? look.name : 'Natural'}</div>
-    <div><b>Encima:</b> ${ov}</div>
-    <div><b>Música:</b> ${musicOn ? `${musicOn} canción(es), ${s.music.mode === 'random' ? 'al azar' : 'en orden'}${s.music.beatSync !== false ? ', al ritmo' : ''}` : '<span class="warnText">sin música: agregá canciones</span>'}</div>`;
-  $('tOverlay').textContent = ov === 'nada' ? 'sin nada' : ov.replace(/&\w+;/g, '');
-  $('tMusic').textContent = musicOn ? (musicOn === 1 ? '1 canción' : `${musicOn} canciones`) : 'sin música';
-  $('tSpeed').textContent = preset ? preset.name : 'Personalizado';
-  $('tFx').textContent = `${fx ? fx.name : '-'}${look && look.id !== 'none' ? ' · ' + look.name : ''}`;
-  $('tGallery').textContent = 'tus videos';
+  $('tEvent').textContent = s.profileName || '';
+  $('tOverlay').textContent = ovList.join(' + ') || 'sin texto ni marco';
+  const nPts = state.tracks.filter(t => t.enabled !== false).reduce((a, t) => a + trackPoints(t).length, 0);
+  $('tMusic').textContent = musicOn ? (musicOn === 1 ? '1 canción' : musicOn + ' canciones') + (nPts > musicOn ? ' · ' + nPts + ' puntos para variar' : '') : 'sin música';
+  $('tSpeed').textContent = 'graba ' + s.capture.seconds + ' s · video de ' + fmtSec(dur) + ' · ' + (preset ? preset.name : 'a mi medida');
+  $('tFx').textContent = (fx ? fx.name : '-') + (look && look.id !== 'none' ? ' · ' + look.name : '');
+  $('tStart').textContent = 'cuenta de ' + s.capture.countdown + ' s' + (s.capture.motionStart ? ' · arranca al girar' : '');
+  $('tDevice').textContent = 'calidad ' + (s.output.res === '1080' ? 'alta' : 'normal') + ' · cámara ' + (s.capture.facing === 'user' ? 'frontal' : 'trasera');
+  const hw = $('homeWarn');
+  const warns = [];
+  if (!musicOn) warns.push('⚠ Este evento no tiene música cargada: los videos van a salir sin música.');
+  if (state.rawCount) warns.push('⚠ ' + (state.rawCount === 1 ? 'Hay 1 video que quedó sin editar' : 'Hay ' + state.rawCount + ' videos que quedaron sin editar') + ' (se cortó la edición). No se perdió: está en Galería → Sin editar; abrilo y tocá “Editar este video”.');
+  if (state.low) warns.push('⚠ Queda poco lugar en el teléfono: avisale al encargado (hay que compartir y borrar videos viejos).');
+  hw.innerHTML = warns.map(escapeHtml).join('<br>');
+  hw.classList.toggle('hidden', !warns.length);
+  lowSpace().then((l) => { if (l !== !!state.low) { state.low = l; renderSummary(); } });
+  if (!recording && !state.abort && !state.origJob) db.all('videos').then((v) => { const n = v.filter((x) => x.kind === 'raw').length; if (n !== (state.rawCount || 0)) { state.rawCount = n; renderSummary(); } }).catch(() => {});
   if ($('screen-home').classList.contains('active')) drawHomePreview();
 }
 
@@ -94,14 +102,16 @@ function checkSupport() {
 let recording = false; // cuenta regresiva o grabación en curso
 let capturing = false; // grabando de verdad (después de la cuenta regresiva)
 let stopRequested = false; // el control Bluetooth pidió cortar antes
+let cancelRequested = false; // se tocó la ✕ durante la cuenta regresiva o la grabación: se descarta
 
-// ---------- empezar al girar la plataforma (opcional: Configuración → 6) ----------
+// ---------- empezar al girar la plataforma (opcional: Preparar evento → Arranque) ----------
 // Usa el giroscopio del iPhone: si gira más rápido que el umbral durante 0,4 s, arranca la grabación (con su cuenta
 // regresiva). Se vuelve a habilitar cuando la plataforma queda quieta 2 s. Se apaga con el botón 🔄 de la pantalla de
-// grabar o en Configuración, por si el sensor anda mal; el botón rojo funciona siempre.
+// grabar (solo lo pausa) o en Preparar evento, por si el sensor anda mal; el botón rojo funciona siempre.
 const THRESHOLDS = { baja: 45, media: 25, alta: 12 }; // grados por segundo
 let motionListening = false;
 let motionArmed = true;
+let motionPaused = false; // (pausa desde la cámara: no se guarda)
 let fastSince = 0;
 let stillSince = 0;
 async function askMotionPermission() {
@@ -119,7 +129,7 @@ function recordReady() {
   return $('screen-record').classList.contains('active') && camOpen && !recording && !$('btnShutter').disabled;
 }
 function onMotion(e) {
-  if (!state.settings.capture.motionStart) return;
+  if (!state.settings.capture.motionStart || motionPaused) return;
   const r = e.rotationRate;
   if (!r) return;
   const speed = Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0);
@@ -147,10 +157,11 @@ function onMotion(e) {
 function updateMotionUi() {
   const on = !!state.settings.capture.motionStart;
   const b = $('btnMotion');
-  b.hidden = false;
-  b.classList.toggle('on', on);
-  b.classList.toggle('waiting', on && !motionArmed);
-  b.textContent = !on ? '🔄 Giro: apagado' : motionArmed ? '🔄 Arranca al girar' : '⏸ Esperando que se detenga';
+  b.hidden = !on; // (solo aparece si en "Preparar evento" se prendió "empezar al girar")
+  b.classList.toggle('on', on && !motionPaused);
+  b.classList.toggle('waiting', on && !motionPaused && !motionArmed);
+  b.textContent = motionPaused ? '▶ Giro en pausa' : motionArmed ? '🔄 Arranca al girar' : '⏸ Esperando que frene';
+  if ($('capMotionSensBox')) $('capMotionSensBox').classList.toggle('hidden', !on);
 }
 // Prender el sensor (desde un toque: en iOS el permiso solo se puede pedir así). Si no hay permiso, queda el botón.
 async function enableMotion(on) {
@@ -180,7 +191,7 @@ let camOpening = false; // (mientras se abre, otro pedido no abre una segunda c�
 let camStream = null;
 async function goRecord() {
   // El permiso del sensor tiene que pedirse antes de cualquier espera (iOS solo lo da dentro del toque).
-  if (state.settings.capture.motionStart) askMotionPermission().catch((e) => { state.settings.capture.motionStart = false; save(); updateMotionUi(); toast(`${e.message} Se graba con el botón.`, 5000); });
+  if (state.settings.capture.motionStart) askMotionPermission().catch((e) => { motionPaused = true; updateMotionUi(); toast(`${e.message} Se graba con el botón.`, 5000); });
   motionArmed = true;
   show('screen-record');
   updateMotionUi();
@@ -200,7 +211,7 @@ async function goRecord() {
     await cam.play().catch(() => {});
     camOpen = true;
     const st = cameraSettings() || settings;
-    $('camInfo').textContent = `${st.width || '?'}×${st.height || '?'} · ${st.frameRate ? Math.round(st.frameRate) : '?'} fps`;
+    $('camInfo').textContent = `Cámara: ${st.width || '?'}×${st.height || '?'} · ${st.frameRate ? Math.round(st.frameRate) : '?'} fps`;
     $('btnShutter').disabled = false;
   } catch (e) {
     console.error(e);
@@ -213,31 +224,48 @@ function stopCamera() { closeCamera(); camStream = null; camOpen = false; $('cam
 
 async function startCountdownAndRecord() {
   if (recording) return;
+  setIdle(false);
   try { const ac = audioContext(); if (ac.state === 'suspended') ac.resume(); } catch (e) { /* */ }
   recording = true;
   stopRequested = false;
+  cancelRequested = false;
+  keepAwake(true);
   try {
     await countdownAndRecord();
   } finally {
     recording = false;
     capturing = false;
     stopRequested = false;
+    cancelRequested = false;
+    keepAwake(false);
   }
 }
 async function countdownAndRecord() {
   const s = state.settings;
   $('btnShutter').disabled = true;
+  // Si todavía se está guardando el original del video anterior, se lo espera durante la cuenta regresiva (como mucho
+  // 4 s más, con cuenta regresiva en 0): nunca deja al personal sin poder grabar.
+  const origWait = state.origJob ? Promise.race([state.origJob, wait(8000)]) : null;
   const center = $('recCenter');
   center.classList.add('text');
   center.textContent = s.capture.readyText || '';
+  const cancelled = () => { // (se tocó la ✕)
+    if (!cancelRequested) return false;
+    center.classList.remove('text'); center.textContent = ''; $('recBar').classList.remove('on'); $('recStatus').textContent = ''; $('btnShutter').disabled = false;
+    toast('Grabación cancelada');
+    return true;
+  };
   await wait(s.capture.countdown > 0 ? 900 : 300);
   center.classList.remove('text');
   for (let n = s.capture.countdown; n > 0; n--) {
+    if (cancelled()) return;
     center.textContent = String(n);
     beep(n === 1 ? 880 : 660, 0.12);
     await wait(1000);
   }
   center.textContent = '';
+  if (cancelled()) return;
+  if (origWait && state.origJob) { $('recStatus').textContent = 'Un momento…'; await Promise.race([origWait, wait(4000)]); } // (que no se pise con la grabación)
   $('recBar').classList.add('on');
   $('recStatus').textContent = 'GRABANDO';
   beep(1046, 0.25);
@@ -259,13 +287,34 @@ async function countdownAndRecord() {
   }
   capturing = false;
   $('recBar').classList.remove('on');
-  $('recStatus').textContent = '';
+  if (cancelled()) return;
   state.lastClip = clip;
-  await processClip(clip, 'record');
+  // Protección: lo grabado se guarda en el teléfono ANTES de editarlo. Si la app se cierra o se bloquea la pantalla
+  // en medio de la edición, el video queda en Galería → Sin editar y se puede editar después.
+  let rawId = null;
+  $('recStatus').textContent = 'Guardando…';
+  try { rawId = await saveRaw(clip); } catch (e) { console.warn('No se pudo guardar lo grabado antes de editar', e); }
+  $('recStatus').textContent = '';
+  await processClip(clip, 'record', { rawId });
+}
+async function saveRaw(clip) {
+  const id = db.uid();
+  await db.put('videos', { id, created: Date.now(), kind: 'raw', name: videoName('sin_editar'), blob: clip.blob, size: clip.blob.size, duration: clip.seconds, fps: clip.fps, width: clip.width, height: clip.height, frames: clip.frames });
+  return id;
+}
+// Mientras graba o edita, se le pide al teléfono que no apague la pantalla sola.
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on) { if (!wakeLock && navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); }
+    else if (wakeLock) { const w = wakeLock; wakeLock = null; await w.release(); }
+  } catch (e) { wakeLock = null; }
 }
 
-async function processClip(clip, from) {
-  state.resultFrom = from;
+// from: 'record' (recién grabado), 'preview' (prueba, no se guarda) o 'edit' (un video de la galería o del teléfono).
+async function processClip(clip, from, opts = {}) {
+  state.resultFrom = from === 'edit' ? 'gallery' : from;
+  keepAwake(true);
   const s = state.settings;
   // Mostrar el canvas de render en lugar de la cámara mientras se procesa.
   const canvas = $('renderCanvas');
@@ -283,31 +332,32 @@ async function processClip(clip, from) {
     });
     state.lastResult = res;
     busy(false);
-    if (from === 'record' && s.output.saveToGallery) {
+    let savedId = null;
+    if (from === 'record' || from === 'edit') {
       try {
-        await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'edited', name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration });
+        savedId = db.uid();
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration });
       } catch (e) {
         console.warn(e);
+        savedId = null;
         toast('No entra en la galería (poco espacio): el video igual se puede compartir. Borrá videos viejos en Galería.', 6000);
       }
     }
-    if (from === 'record' && s.output.saveOriginal) {
-      busy('Comprimiendo el original…', 0);
-      try {
-        const orig = await compressClip(clip.blob, { mbps: s.output.originalMbps, res: s.output.res, onProgress: (p) => busy('Comprimiendo el original…', p) });
-        await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'original', name: videoName('original'), blob: orig, size: orig.size, duration: clip.seconds });
-      } catch (e) { console.warn(e); toast('No se pudo comprimir el original'); }
-      busy(false);
-    }
     showResult(res, music);
+    if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
+    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
     busy(false);
-    if (e && e.name === 'AbortError') toast('Edición cancelada');
-    else { console.error(e); toast('Error al editar: ' + (e.message || e), 6000); }
+    const cancel = e && e.name === 'AbortError';
+    if (cancel) toast('Edición cancelada');
+    else { console.error(e); toast(opts.rawId ? 'No se pudo editar. El video quedó guardado en Galería → Sin editar.' : 'Error al editar: ' + (e.message || e), 7000); }
+    // (si se canceló a propósito un video recién grabado, se descarta; si falló, lo grabado queda guardado)
+    if (cancel && from === 'record' && opts.rawId) db.del('videos', opts.rawId).catch(() => {});
     if (from === 'record') { canvas.classList.add('hidden'); $('cam').classList.remove('hidden'); $('btnShutter').disabled = false; }
+    else if (from === 'edit') { renderGallery(); show('screen-gallery'); }
     else show('screen-settings');
-  } finally { state.abort = null; }
+  } finally { state.abort = null; if (!recording) keepAwake(false); }
 }
 
 function videoName(prefix) {
@@ -317,17 +367,40 @@ function videoName(prefix) {
   return `${prefix}_${ev}_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
+async function lowSpace() { const u = await db.usage().catch(() => null); return !!(u && u.quota && (u.usage || 0) / u.quota > 0.8); }
+// El video sin editar se guarda siempre, achicado, mientras se mira el resultado (no hace esperar a nadie).
+// rawId: lo grabado tal cual, que se guardó antes de editar (pesa mucho). Cuando el original achicado queda
+// guardado, ese se borra; si achicarlo falla, se conserva.
+function keepOriginal(clip, rawId = null) {
+  const name = videoName('original');
+  const job = (async () => {
+    try {
+      if (await lowSpace()) { if (rawId) await db.del('videos', rawId); return; } // (queda poco lugar: primero los videos editados)
+      const orig = await compressClip(clip.blob, { mbps: state.settings.output.originalMbps, res: state.settings.output.res });
+      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds });
+      if (rawId) await db.del('videos', rawId);
+    } catch (e) { console.warn('No se pudo guardar el original', e); }
+  })();
+  state.origJob = job;
+  job.finally(() => { if (state.origJob === job) state.origJob = null; if ($('screen-gallery').classList.contains('active') && !selecting) renderGallery(); });
+  return job;
+}
+
 function showResult(res, music) {
-  if (!state.originalReady || state.originalReady.clip !== state.lastClip) { state.originalReady = null; $('btnSaveOriginal').textContent = 'Guardar original (comprimido)'; }
+  const from = state.resultFrom;
   state.viewing = { blob: res.blob, name: res.name || videoName('360'), id: null };
-  $('btnResultDelete').classList.toggle('hidden', state.resultFrom !== 'gallery');
+  $('btnResultDelete').classList.toggle('hidden', from !== 'gallery');
+  $('btnAgain').classList.toggle('hidden', from !== 'record');
+  $('btnEditThis').classList.add('hidden');
   const v = $('resultVideo');
   if (v.src) URL.revokeObjectURL(v.src);
   v.src = URL.createObjectURL(res.blob);
   v.play().catch(() => {});
-  $('resultInfo').textContent = `${fmtSec(res.duration)} · ${res.width}×${res.height} · ${fmtBytes(res.blob.size)}${music ? ` · 🎵 ${music.name}` : ' · sin música'}${res.beats ? ` · al ritmo (${Math.round(res.beats.bpm)} BPM)` : ''}`;
-  $('btnSaveOriginal').classList.toggle('hidden', !state.lastClip || state.resultFrom !== 'record');
-  $('btnAgain').textContent = state.resultFrom === 'record' ? 'Grabar otro' : 'Volver a configuración';
+  const info = $('resultInfo');
+  // (los datos técnicos quedan para las pruebas y para mirar con el dedo apretado; al personal no le sirven)
+  info.dataset.tech = fmtSec(res.duration) + ' · ' + res.width + '×' + res.height + ' · ' + fmtBytes(res.blob.size) + (music ? ' · 🎵 ' + music.name : ' · sin música') + (res.beats ? ' · al ritmo (' + Math.round(res.beats.bpm) + ' BPM)' : '');
+  info.title = info.dataset.tech;
+  info.textContent = from === 'record' ? '✓ Ya quedó guardado en la Galería' : from === 'preview' ? 'Prueba de ' + fmtSec(res.duration) + ' · este video no se guarda' : '';
   show('screen-result');
 }
 
@@ -335,7 +408,8 @@ function showResult(res, music) {
 async function shareBlob(blob, name, { auto = false, button = 'btnShare' } = {}) {
   const file = new File([blob], name, { type: 'video/mp4' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: name }); return true; } catch (e) {
+    try { sharing = true; await navigator.share({ files: [file], title: name }); sharing = false; touch(); return true; } catch (e) {
+      sharing = false; touch();
       if (e.name === 'AbortError') return false;
       if (e.name === 'NotAllowedError') {
         const b = $(button);
@@ -367,13 +441,46 @@ function beep(freq, dur) {
 async function loadTracks() {
   state.tracks = (await db.byKind('music')).sort((a, b) => (a.created || 0) - (b.created || 0));
 }
+// Cada canción tiene varios puntos fuertes (hasta 4) desde donde puede sonar: así 5 canciones dan unas 20 opciones.
+const MAX_POINTS = 4;
+function fmtClock(sec) { sec = Math.max(0, Math.round(sec)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); }
+function trackPoints(t) { return Array.isArray(t.points) && t.points.length ? t.points : [{ t: t.start || 0 }]; }
+// Busca los puntos de una canción que todavía no los tiene (las cortas, ya recortadas, tienen uno solo: su inicio).
+async function ensurePoints(t, decoded, force = false) {
+  if (!force && Array.isArray(t.points) && t.points.length) return t.points;
+  const need = windowLength();
+  let pts = [t.start || 0];
+  if ((t.duration || 0) >= need + 10) {
+    try {
+      const d = decoded || await decodeAudio(t.blob);
+      pts = findHighlights(d.getChannelData(0), d.sampleRate, { need, max: MAX_POINTS });
+      // (si el dueño ya había elegido a mano desde dónde suena, ese punto se conserva)
+      if (!force && (t.start || 0) > 0.5 && !pts.some((x) => Math.abs(x - t.start) < 3)) pts = [t.start, ...pts].slice(0, MAX_POINTS).sort((a, b) => a - b);
+    } catch (e) { console.warn('puntos de la canción', e); }
+  }
+  t.points = pts.map((x) => ({ t: x }));
+  t.sel = Math.max(0, t.points.findIndex((x) => Math.abs(x.t - (t.start || 0)) < 0.01));
+  t.start = t.points[t.sel].t;
+  try { await db.put('assets', t); } catch (e) { /* */ }
+  return t.points;
+}
+// Para cada video: una canción y uno de sus puntos, al azar pero sin repetir hasta haber usado todos, y sin poner
+// la misma canción dos veces seguidas si hay otra.
 async function pickMusic() {
   const on = state.tracks.filter(t => t.enabled !== false);
   if (!on.length) return null;
-  let t;
-  if (state.settings.music.mode === 'random') t = on[Math.floor(Math.random() * on.length)];
-  else { t = on[state.musicSeq % on.length]; state.musicSeq++; localStorage.setItem('booth360.musicSeq', String(state.musicSeq)); }
-  return { blob: t.blob, start: t.start || 0, name: t.name };
+  const opts = on.flatMap((t) => trackPoints(t).map((pt, i) => ({ key: t.id + '@' + i, song: t.group || t.id, t, start: pt.t })));
+  let bag = [];
+  try { bag = JSON.parse(localStorage.getItem('booth360.musicBag') || '[]'); } catch (e) { /* */ }
+  bag = bag.filter((k) => opts.some((o) => o.key === k));
+  if (!bag.length) { bag = opts.map((o) => o.key); for (let i = bag.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [bag[i], bag[j]] = [bag[j], bag[i]]; } }
+  const last = localStorage.getItem('booth360.musicLast');
+  let i = bag.findIndex((k) => opts.find((o) => o.key === k).song !== last);
+  if (i < 0) i = 0;
+  const key = bag.splice(i, 1)[0];
+  const o = opts.find((x) => x.key === key);
+  try { localStorage.setItem('booth360.musicBag', JSON.stringify(bag)); localStorage.setItem('booth360.musicLast', o.song); } catch (e) { /* */ }
+  return { blob: o.t.blob, start: o.start, name: o.t.name };
 }
 
 async function addMusicFiles(files) {
@@ -382,8 +489,12 @@ async function addMusicFiles(files) {
   for (const f of files) {
     busy(`Analizando ${f.name}…`);
     let duration = 0;
-    try { const d = await decodeAudio(f); duration = d.duration; } catch (e) { busy(false); toast(`No se pudo leer ${f.name}`); continue; }
-    await db.put('assets', { id: db.uid(), kind: 'music', name: f.name.replace(/\.[^.]+$/, ''), blob: f, start: 0, enabled: true, duration, created: Date.now() });
+    let d0 = null;
+    try { d0 = await decodeAudio(f); duration = d0.duration; } catch (e) { busy(false); toast(`No se pudo leer ${f.name}`); continue; }
+    const t = { id: db.uid(), kind: 'music', name: f.name.replace(/\.[^.]+$/, ''), blob: f, start: 0, enabled: true, duration, created: Date.now() };
+    await db.put('assets', t);
+    busy(`Buscando los mejores puntos de ${f.name}…`);
+    await ensurePoints(t, d0);
   }
   busy(false);
   await loadTracks();
@@ -396,42 +507,75 @@ function windowLength() { return Math.max(1, finalDuration(state.settings.timeli
 function renderMusicList() {
   const list = $('musicList');
   list.innerHTML = '';
-  if (!state.tracks.length) { list.innerHTML = '<p class="muted small">Todavía no hay canciones: tocá “Agregar canción” y elegí un MP3 o M4A guardado en Archivos.</p>'; return; }
+  if (!state.tracks.length) { list.innerHTML = '<p class="warnText small">Todavía no hay canciones: tocá “Agregar canción” y elegí un MP3 o M4A guardado en Archivos.</p>'; return; }
   for (const t of state.tracks) {
     const el = document.createElement('div'); el.className = 'track';
-    el.innerHTML = `
-      <div class="hdr"><input type="checkbox" class="en" ${t.enabled !== false ? 'checked' : ''}><div class="name">${escapeHtml(t.name)}</div>
-        <button class="btn small play">▶</button><button class="btn small danger del">🗑</button></div>
-      <canvas class="wave" width="600" height="56"></canvas>
-      <div class="foot"><span class="pos"></span><input type="range" class="start" min="0" max="${Math.max(0, (t.duration || 0) - windowLength()).toFixed(1)}" step="0.1" value="${t.start || 0}"></div>`;
+    el.innerHTML = '<div class="hdr"><label class="switch" title="Usar esta canción"><input type="checkbox" class="en" ' + (t.enabled !== false ? 'checked' : '') + '></label><div class="name">' + escapeHtml(t.name) + '</div>' +
+      '<button class="btn small play">▶</button><button class="btn small danger del">🗑</button></div>' +
+      '<canvas class="wave" width="600" height="56"></canvas>' +
+      '<div class="chips pts"></div>' +
+      '<div class="foot"><span class="pos"></span><input type="range" class="start" min="0" max="' + Math.max(0, (t.duration || 0) - windowLength()).toFixed(1) + '" step="0.1" value="' + (t.start || 0) + '"></div>' +
+      '<div class="ptbtns"><button class="btn small add">＋ Otro punto</button><button class="btn small tertiary find">✨ Buscar los mejores</button><button class="btn small danger rm">🗑 Quitar punto</button></div>';
     list.appendChild(el);
-    const wave = el.querySelector('.wave'), startIn = el.querySelector('.start'), pos = el.querySelector('.pos');
+    const wave = el.querySelector('.wave'), startIn = el.querySelector('.start'), pos = el.querySelector('.pos'), chipBox = el.querySelector('.pts');
+    const own = () => { if (!Array.isArray(t.points) || !t.points.length) t.points = [{ t: t.start || 0 }]; return t.points; };
+    const cur = () => Math.max(0, Math.min(trackPoints(t).length - 1, t.sel || 0));
+    let saveT = null;
+    const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => db.put('assets', t).catch(() => {}), 600); };
+    const chipsDraw = () => {
+      const pts = trackPoints(t);
+      chipBox.innerHTML = '';
+      pts.forEach((pt, i) => { const b = document.createElement('button'); b.className = 'chip' + (i === cur() ? ' on' : ''); b.textContent = 'Punto ' + (i + 1) + ' · ' + fmtClock(pt.t); b.onclick = () => { t.sel = i; t.start = pt.t; startIn.value = pt.t; draw(); persist(); }; chipBox.appendChild(b); });
+      el.querySelector('.rm').classList.toggle('hidden', pts.length < 2);
+      el.querySelector('.add').classList.toggle('hidden', pts.length >= 6 || (t.duration || 0) < windowLength() + 10);
+      el.querySelector('.find').classList.toggle('hidden', (t.duration || 0) < windowLength() + 10);
+    };
     const draw = async () => {
       const peaks = await getPeaks(t);
       const ctx = wave.getContext('2d'); const W = wave.width, H = wave.height;
       ctx.clearRect(0, 0, W, H);
       const winLen = windowLength(); const dur = t.duration || 1;
-      const x0 = (t.start || 0) / dur * W, x1 = Math.min(W, ((t.start || 0) + winLen) / dur * W);
-      ctx.fillStyle = '#ff3d7f33'; ctx.fillRect(x0, 0, x1 - x0, H);
+      const pts = trackPoints(t), at = pts[cur()].t;
+      const x0 = at / dur * W, x1 = Math.min(W, (at + winLen) / dur * W);
+      ctx.fillStyle = '#2dd4bf33'; ctx.fillRect(x0, 0, x1 - x0, H);
       for (let i = 0; i < peaks.length; i++) {
         const x = i / peaks.length * W; const h = Math.max(1, peaks[i] * (H - 4));
-        ctx.fillStyle = x >= x0 && x <= x1 ? '#ff3d7f' : '#5c5c70';
+        ctx.fillStyle = x >= x0 && x <= x1 ? '#2dd4bf' : '#5c5c70';
         ctx.fillRect(x, (H - h) / 2, Math.max(1, W / peaks.length - 0.5), h);
       }
-      pos.textContent = `Desde ${fmtSec(t.start || 0)} · tramo de ${fmtSec(winLen)} · canción ${fmtSec(dur)}`;
+      // una marca por punto (la del elegido, más gruesa)
+      pts.forEach((pt, i) => { const x = pt.t / dur * W; ctx.fillStyle = '#ffffff'; ctx.fillRect(x - (i === cur() ? 2 : 1), 0, i === cur() ? 4 : 2, H); ctx.font = '700 15px system-ui, sans-serif'; ctx.fillText(String(i + 1), x + 5, 14); });
+      pos.textContent = 'Punto ' + (cur() + 1) + ' de ' + pts.length + ' · suena desde ' + fmtClock(at) + ' · usa ' + fmtSec(winLen) + ' de ' + fmtClock(dur);
+      chipsDraw();
     };
     draw();
-    let saveT = null;
-    const setStart = (v) => { t.start = Math.max(0, Math.min(v, Math.max(0, (t.duration || 0) - 1))); startIn.value = t.start; draw(); clearTimeout(saveT); saveT = setTimeout(() => db.put('assets', t).catch(() => {}), 600); };
+    const setStart = (v) => { const pts = own(); const pt = pts[cur()]; pt.t = Math.max(0, Math.min(v, Math.max(0, (t.duration || 0) - 1))); t.start = pt.t; startIn.value = pt.t; draw(); persist(); };
     startIn.addEventListener('input', () => setStart(+startIn.value));
-    // Tocar/arrastrar sobre la onda para ubicar el inicio.
+    // Tocar/arrastrar sobre la onda mueve el punto elegido.
     const fromPointer = (ev) => { const r = wave.getBoundingClientRect(); const x = (ev.clientX - r.left) / r.width; setStart(Math.max(0, x * (t.duration || 0) - windowLength() / 2)); };
     let dragging = false;
     wave.addEventListener('pointerdown', (ev) => { dragging = true; wave.setPointerCapture(ev.pointerId); fromPointer(ev); });
     wave.addEventListener('pointermove', (ev) => { if (dragging) fromPointer(ev); });
     wave.addEventListener('pointerup', () => { dragging = false; });
+    el.querySelector('.add').onclick = () => { // (el punto nuevo cae en el hueco más grande entre los que hay)
+      const pts = own(); const end = Math.max(0, (t.duration || 0) - windowLength() - 3);
+      const marks = [0, ...pts.map((x) => x.t).sort((a, b) => a - b), end];
+      let best = 0, at = end / 2;
+      for (let i = 1; i < marks.length; i++) if (marks[i] - marks[i - 1] > best) { best = marks[i] - marks[i - 1]; at = (marks[i] + marks[i - 1]) / 2; }
+      pts.push({ t: +at.toFixed(1) }); pts.sort((a, b) => a.t - b.t);
+      t.sel = pts.findIndex((x) => x.t === +at.toFixed(1)); t.start = pts[t.sel].t; startIn.value = t.start;
+      draw(); persist(); renderSummary();
+      toast('Punto nuevo: movelo sobre la onda y escuchalo con ▶');
+    };
+    el.querySelector('.rm').onclick = () => { const pts = own(); if (pts.length < 2) return; pts.splice(cur(), 1); t.sel = 0; t.start = pts[0].t; startIn.value = t.start; draw(); persist(); renderSummary(); };
+    el.querySelector('.find').onclick = async () => {
+      busy('Buscando los mejores puntos…');
+      await ensurePoints(t, null, true);
+      busy(false); startIn.value = t.start; draw(); renderSummary();
+      toast(t.points.length === 1 ? 'Encontré 1 punto' : 'Encontré ' + t.points.length + ' puntos');
+    };
     el.querySelector('.en').addEventListener('change', async (ev) => { t.enabled = ev.target.checked; await db.put('assets', t); save(); });
-    el.querySelector('.del').addEventListener('click', async () => { if (!confirm(`¿Borrar “${t.name}”?`)) return; await db.del('assets', t.id); await loadTracks(); renderMusicList(); save(); });
+    el.querySelector('.del').addEventListener('click', async () => { if (!confirm('¿Borrar “' + t.name + '”?')) return; await db.del('assets', t.id); await loadTracks(); renderMusicList(); save(); });
     el.querySelector('.play').addEventListener('click', (ev) => previewTrack(t, ev.target));
   }
 }
@@ -439,7 +583,7 @@ function renderMusicList() {
 // y el iPhone cerraba la app). Se guarda la promesa: dos dibujos a la vez no decodifican dos veces.
 async function getPeaks(t) {
   if (!state.decodedCache.has(t.id)) {
-    const job = decodeAudio(t.blob).then((d) => waveformPeaks(d, 240));
+    const job = decodeAudio(t.blob).then(async (d) => { const had = Array.isArray(t.points) && t.points.length; await ensurePoints(t, d); if (!had) renderSummary(); return waveformPeaks(d, 240); });
     state.decodedCache.set(t.id, job);
     job.catch(() => state.decodedCache.delete(t.id));
   }
@@ -475,20 +619,49 @@ async function getEndCard() {
 // para preparar los eventos antes y cambiar de uno a otro con un toque. Las canciones son las mismas para todos.
 const PKEY = 'booth360.profiles.v1';
 function loadProfiles() { try { return JSON.parse(localStorage.getItem(PKEY) || '{}') || {}; } catch (e) { return {}; } }
+function storeProfiles(p) { localStorage.setItem(PKEY, JSON.stringify(p)); }
+const profileNames = () => Object.keys(loadProfiles()).sort((a, b) => a.localeCompare(b, 'es'));
+// ¿Otro evento usa esta imagen? (el evento elegido no cuenta: es justo el que se está cambiando)
 function assetInProfiles(id) {
   if (!id) return false;
-  return Object.values(loadProfiles()).some((p) => (p.overlay && (p.overlay.imageId === id || (p.overlay.stickers || []).some((st) => st.assetId === id))) || (p.endCard && p.endCard.imageId === id));
+  const cur = state.settings.profileName;
+  return Object.entries(loadProfiles()).some(([n, p]) => n !== cur && ((p.overlay && (p.overlay.imageId === id || (p.overlay.stickers || []).some((st) => st.assetId === id))) || (p.endCard && p.endCard.imageId === id)));
 }
-function renderProfiles() {
+// Los cambios se guardan solos en el evento elegido (antes había que acordarse de tocar "Guardar").
+function syncProfile() {
+  const n = state.settings.profileName;
+  if (!n) return;
   const p = loadProfiles();
+  const snap = structuredClone(state.settings);
+  delete snap.profileName;
+  p[n] = snap;
+  try { storeProfiles(p); } catch (e) { console.warn(e); }
+}
+// Siempre hay un evento elegido: lo que estaba configurado sin guardar pasa a ser un evento con su nombre.
+function ensureProfile() {
+  const s = state.settings;
+  const p = loadProfiles();
+  if (s.profileName && p[s.profileName]) return;
+  let name = (s.eventName || '').trim() || 'Mi evento 360';
+  if (p[name]) { let i = 2; while (p[name + ' ' + i]) i++; name = name + ' ' + i; }
+  s.profileName = name; s.eventName = name;
+  saveSettings(s); syncProfile();
+}
+function renderProfileOptions() {
   const sel = $('profileSel');
-  const names = Object.keys(p).sort((a, b) => a.localeCompare(b, 'es'));
-  sel.innerHTML = `<option value="">${names.length ? '— Elegí un perfil guardado —' : '(todavía no hay perfiles)'}</option>` + names.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
-  sel.value = state.settings.profileName && p[state.settings.profileName] ? state.settings.profileName : '';
-  $('btnProfileDel').disabled = !sel.value;
+  sel.innerHTML = profileNames().map((n) => '<option value="' + escapeHtml(n) + '">' + escapeHtml(n) + '</option>').join('');
+  sel.value = state.settings.profileName || '';
+}
+function renderProfiles() { renderProfileOptions(); $('eventName').value = state.settings.profileName || ''; }
+function switchToProfile(name) {
+  const snap = loadProfiles()[name];
+  if (!snap) return;
+  replaceSettings({ ...structuredClone(snap), profileName: name });
+  location.reload(); // (vuelve a armar todo con ese evento)
 }
 // Evento armado en la PC (archivo .evento360): trae la configuración del evento y sus canciones ya cortadas. Al
-// importarlo se guardan las canciones en el teléfono, se crea el perfil con ese nombre y queda elegido.
+// importarlo se guardan las canciones en el teléfono, se crea el evento con ese nombre y queda elegido.
+// Lo que el archivo no trae (velocidades, efectos, arranque, cierre con logo) se copia del evento que estaba elegido.
 // { format: 'booth360-evento', name, settings: {...}, onlyTheseTracks, tracks: [{ name, start, duration, mime, data (base64) }] }
 async function importEventFile(file) {
   let pkg;
@@ -500,7 +673,7 @@ async function importEventFile(file) {
     const names = new Set(tracks.map((t) => t.name));
     let n = 0;
     for (const t of tracks) {
-      busy(`Guardando ${t.name}…`, tracks.length ? n / tracks.length : null);
+      busy('Guardando ' + t.name + '…', tracks.length ? n / tracks.length : null);
       const bin = atob(t.data);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -508,21 +681,27 @@ async function importEventFile(file) {
       let duration = +t.duration || 0;
       if (!duration) { try { duration = (await decodeAudio(blob)).duration; } catch (e) { /* */ } }
       for (const o of old) if (o.name === t.name) await db.del('assets', o.id); // la misma canción no queda dos veces
-      await db.put('assets', { id: db.uid(), kind: 'music', name: t.name, blob, start: +t.start || 0, enabled: true, duration, created: Date.now() + n });
+      await db.put('assets', { id: db.uid(), kind: 'music', name: t.name, group: t.group || t.name, blob, start: +t.start || 0, points: [{ t: +t.start || 0 }], enabled: true, duration, created: Date.now() + n });
       n++;
     }
-    // Las canciones son las mismas para todos los perfiles: si el evento pide solo las suyas, las demás se apagan (no se borran).
+    // Las canciones son las mismas para todos los eventos: si el evento pide solo las suyas, las demás se apagan (no se borran).
     if (pkg.onlyTheseTracks && tracks.length) for (const o of old) if (!names.has(o.name) && o.enabled !== false) await db.put('assets', { ...o, enabled: false });
     const given = pkg.settings || {};
-    const snap = { ...structuredClone(DEFAULTS), ...structuredClone(given) };
-    for (const k of Object.keys(DEFAULTS)) if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k])) snap[k] = { ...structuredClone(DEFAULTS[k]), ...structuredClone(given[k] || {}) };
-    delete snap.profileName;
     const p = loadProfiles();
+    // Si el evento ya existe (se reimporta, por ejemplo con canciones nuevas) se conserva lo que ya tenía preparado.
+    const cur = structuredClone(p[pkg.name] || state.settings);
+    const ovEmpty = (o) => !o || (!(o.imageId) && !((o.stickers || []).length) && !(o.textOn && (o.text || '').trim()));
+    if (p[pkg.name] && ovEmpty(given.overlay)) delete given.overlay;
+    const snap = { ...cur, ...structuredClone(given) };
+    for (const k of Object.keys(DEFAULTS)) if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k])) snap[k] = given[k] ? { ...structuredClone(DEFAULTS[k]), ...structuredClone(given[k]) } : cur[k];
+    delete snap.profileName;
+    snap.eventName = pkg.name;
+    if (snap.overlay) snap.overlay.emoji = '';
     p[pkg.name] = snap;
-    localStorage.setItem(PKEY, JSON.stringify(p));
-    saveSettings({ ...structuredClone(snap), profileName: pkg.name });
+    storeProfiles(p);
+    replaceSettings({ ...structuredClone(snap), profileName: pkg.name });
     busy(false);
-    alert(`Evento “${pkg.name}” importado${tracks.length ? ` con ${tracks.length} canción(es)` : ''}.`);
+    alert('Evento “' + pkg.name + '” importado' + (tracks.length ? ' con ' + tracks.length + ' canción(es)' : '') + '.');
     location.reload();
   } catch (e) {
     console.error(e);
@@ -533,37 +712,44 @@ async function importEventFile(file) {
 function bindProfiles() {
   renderProfiles();
   $('eventFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importEventFile(f); };
-  $('profileSel').onchange = () => {
-    const name = $('profileSel').value;
-    $('btnProfileDel').disabled = !name;
-    const snap = name && loadProfiles()[name];
-    if (!snap) return;
-    saveSettings({ ...structuredClone(snap), profileName: name });
-    location.reload(); // (vuelve a armar toda la configuración con el perfil)
+  $('profileSel').onchange = () => switchToProfile($('profileSel').value);
+  // El nombre del evento es el del perfil: al escribirlo se renombra (si está vacío o repetido, se resuelve al salir del campo).
+  const nameIn = $('eventName');
+  nameIn.oninput = () => {
+    const v = nameIn.value.trim(), s = state.settings, p = loadProfiles();
+    if (!v || v === s.profileName || p[v]) return;
+    p[v] = p[s.profileName]; delete p[s.profileName];
+    storeProfiles(p);
+    s.profileName = v; s.eventName = v;
+    save(); renderProfileOptions();
+  };
+  nameIn.onchange = () => {
+    const v = nameIn.value.trim();
+    if (v !== state.settings.profileName) toast(v ? 'Ya hay otro evento con ese nombre' : 'El evento necesita un nombre');
+    nameIn.value = state.settings.profileName;
   };
   $('btnProfileSave').onclick = () => {
-    const sug = state.settings.profileName || state.settings.eventName || '';
-    const name = (prompt('Nombre del perfil (por ejemplo "15 de Dana" o "Casamientos")', sug) || '').trim();
+    const name = (prompt('Nombre del evento nuevo (arranca como copia de este, después lo cambiás)', '') || '').trim();
     if (!name) return;
     const p = loadProfiles();
-    if (p[name] && name !== state.settings.profileName && !confirm(`Ya existe "${name}". ¿Reemplazarlo?`)) return;
+    if (p[name]) return toast('Ya hay un evento con ese nombre');
     const snap = structuredClone(state.settings);
-    delete snap.profileName;
+    delete snap.profileName; snap.eventName = name;
     p[name] = snap;
-    localStorage.setItem(PKEY, JSON.stringify(p));
-    state.settings.profileName = name;
-    save();
-    renderProfiles();
-    toast(`Perfil “${name}” guardado`);
+    storeProfiles(p);
+    state.settings.profileName = name; state.settings.eventName = name;
+    save(); renderProfiles();
+    toast('Ahora estás preparando “' + name + '”');
   };
   $('btnProfileDel').onclick = () => {
-    const name = $('profileSel').value;
-    if (!name || !confirm(`¿Borrar el perfil “${name}”? (los videos no se borran)`)) return;
+    const name = state.settings.profileName;
+    if (!confirm('¿Borrar el evento “' + name + '”? Los videos ya grabados no se borran.')) return;
     const p = loadProfiles();
     delete p[name];
-    localStorage.setItem(PKEY, JSON.stringify(p));
-    if (state.settings.profileName === name) { delete state.settings.profileName; save(); }
-    renderProfiles();
+    let next = Object.keys(p).sort((a, b) => a.localeCompare(b, 'es'))[0];
+    if (!next) { next = DEFAULTS.eventName; p[next] = structuredClone(DEFAULTS); }
+    storeProfiles(p);
+    switchToProfile(next);
   };
 }
 
@@ -588,6 +774,8 @@ async function getOverlayAssets() {
 // Para que el modo viejo ("text" / "image" / "none") siga diciendo lo mismo que los interruptores nuevos.
 function syncOverlayMode() {
   const o = state.settings.overlay;
+  o.textOn = !!(o.text || '').trim(); // (texto vacío = sin texto; ya no hay un interruptor aparte)
+  o.imageOn = !!(o.imageOn && o.imageId);
   o.mode = o.textOn ? 'text' : o.imageOn ? 'image' : (o.stickers || []).length ? 'stickers' : 'none';
 }
 // Un cuadro del último video (o del video de prueba) para ver el texto y los adornos sobre una imagen real.
@@ -646,7 +834,7 @@ function drawOverlayPreview() {
       const b = ovBoxes.find((x) => x.id === ovSel);
       if (b) {
         const ctx = c.getContext('2d');
-        ctx.save(); ctx.setLineDash([8, 6]); ctx.lineWidth = 2.5; ctx.strokeStyle = '#ff3d7f';
+        ctx.save(); ctx.setLineDash([8, 6]); ctx.lineWidth = 2.5; ctx.strokeStyle = '#2dd4bf';
         ctx.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12); ctx.restore();
       }
     } while (ovAgain);
@@ -724,91 +912,118 @@ function bindOverlayDrag() {
 }
 
 // ---------- línea de tiempo ----------
+let tlEditorOpen = false;
 function renderPresets() {
+  const tl = state.settings.timeline;
   const box = $('presetChips'); box.innerHTML = '';
   for (const p of PRESETS) {
-    const b = document.createElement('button'); b.className = 'chip' + (state.settings.timeline.preset === p.id ? ' on' : ''); b.textContent = p.name;
-    b.onclick = () => { state.settings.timeline.preset = p.id; state.settings.timeline.segments = p.segments.map(s => ({ ...s })); state.settings.timeline.reverse = p.reverse; save(); renderPresets(); renderSegments(); };
+    const b = document.createElement('button'); b.className = 'chip' + (tl.preset === p.id ? ' on' : ''); b.textContent = p.name;
+    b.onclick = () => { tl.preset = p.id; tl.segments = p.segments.map(s => ({ ...s })); tl.reverse = p.reverse; save(); renderPresets(); renderSegments(); };
     box.appendChild(b);
   }
-  const custom = document.createElement('button'); custom.className = 'chip' + (state.settings.timeline.preset === 'custom' ? ' on' : ''); custom.textContent = 'Personalizado'; custom.disabled = true; box.appendChild(custom);
-  $('tlReverse').checked = !!state.settings.timeline.reverse;
-  $('tlSmooth').checked = !!state.settings.timeline.smooth;
+  // "A mi medida": abre el armado por partes (cuánto va rápido, cuánto lento, qué parte de la grabación usa cada una).
+  const custom = document.createElement('button'); custom.id = 'btnTlCustom'; custom.className = 'chip' + (tl.preset === 'custom' ? ' on' : '');
+  custom.textContent = tl.preset === 'custom' ? '✏️ A mi medida' : tl.custom ? '✏️ Mi armado a medida' : tlEditorOpen ? '✏️ Cerrar el armado' : '✏️ Armarlo a mi medida';
+  custom.onclick = () => {
+    if (tl.preset !== 'custom' && tl.custom) { tl.segments = tl.custom.segments.map((x) => ({ ...x })); tl.reverse = !!tl.custom.reverse; tl.preset = 'custom'; save(); renderPresets(); renderSegments(); return; }
+    tlEditorOpen = !tlEditorOpen; renderPresets();
+  };
+  box.appendChild(custom);
+  if (tl.preset !== 'custom' && tl.custom) { // (con un armado guardado, también se puede partir del estilo elegido)
+    const edit = document.createElement('button'); edit.className = 'chip'; edit.textContent = tlEditorOpen ? '✏️ Cerrar' : '✏️ Cambiar este estilo';
+    edit.onclick = () => { tlEditorOpen = !tlEditorOpen; renderPresets(); };
+    box.appendChild(edit);
+  }
+  $('tlEditor').classList.toggle('hidden', !(tlEditorOpen || tl.preset === 'custom'));
+  $('tlReverse').checked = !!tl.reverse;
 }
-function markCustom() { state.settings.timeline.preset = 'custom'; renderPresets(); }
+function markCustom() { const tl = state.settings.timeline; tl.preset = 'custom'; tl.custom = { segments: tl.segments.map((x) => ({ ...x })), reverse: !!tl.reverse }; renderPresets(); }
 function renderSegments() {
   const box = $('segments'); box.innerHTML = '';
   const segs = state.settings.timeline.segments;
   segs.forEach((seg, i) => {
     const el = document.createElement('div'); el.className = 'segment';
-    el.innerHTML = `<div class="hdr"><b>Tramo ${i + 1}</b><div><button class="btn small up">↑</button> <button class="btn small danger del">🗑</button></div></div>
-      <div class="chips speeds"></div>
-      <div class="chips dirs"><button class="chip fwd">Adelante ▶</button><button class="chip rev">◀ Atrás (reverso)</button></div>
-      <div class="holdrow"><span class="small muted">Congelar la imagen al final:</span><div class="chips holds"></div></div>
-      <div class="range">Parte del clip: <span class="lbl"></span></div>
-      <div class="range"><span>De</span><input type="range" class="from" min="0" max="100" step="5" value="${seg.from}"><span>a</span><input type="range" class="to" min="0" max="100" step="5" value="${seg.to}"></div>`;
+    el.innerHTML = '<div class="hdr"><b>Parte ' + (i + 1) + '</b><div><button class="btn small up" title="Subir">↑</button><button class="btn small danger del" title="Quitar">🗑</button></div></div>' +
+      '<div class="lblrow">Velocidad (1x = normal)</div><div class="chips speeds"></div>' +
+      '<div class="chips dirs"><button class="chip fwd">Hacia adelante ▶</button><button class="chip rev">◀ Hacia atrás</button></div>' +
+      '<div class="holdrow"><span class="small muted">Pausa al terminar esta parte:</span><div class="chips holds"></div></div>' +
+      '<div class="lblrow">Qué parte de la grabación usa: <b class="lbl"></b></div>' +
+      '<div class="range"><span>Desde</span><input type="range" class="from" min="0" max="100" step="5" value="' + seg.from + '"><span>hasta</span><input type="range" class="to" min="0" max="100" step="5" value="' + seg.to + '"></div>';
     box.appendChild(el);
     const sp = el.querySelector('.speeds');
-    for (const v of SPEEDS) { const b = document.createElement('button'); b.className = 'chip' + (+seg.speed === v ? ' on' : ''); b.textContent = `${v}x`; b.onclick = () => { seg.speed = v; markCustom(); save(); renderSegments(); }; sp.appendChild(b); }
+    for (const v of SPEEDS) { const b = document.createElement('button'); b.className = 'chip' + (+seg.speed === v ? ' on' : ''); b.textContent = v + 'x'; b.onclick = () => { seg.speed = v; markCustom(); save(); renderSegments(); }; sp.appendChild(b); }
     const hb = el.querySelector('.holds');
     for (const [v, name] of [[0, 'No'], [0.5, '½ s'], [1, '1 s'], [2, '2 s']]) { const b = document.createElement('button'); b.className = 'chip' + ((+seg.hold || 0) === v ? ' on' : ''); b.textContent = name; b.onclick = () => { seg.hold = v; markCustom(); save(); renderSegments(); }; hb.appendChild(b); }
     el.querySelector('.fwd').classList.toggle('on', seg.dir !== 'rev'); el.querySelector('.rev').classList.toggle('on', seg.dir === 'rev');
     el.querySelector('.fwd').onclick = () => { seg.dir = 'fwd'; markCustom(); save(); renderSegments(); };
     el.querySelector('.rev').onclick = () => { seg.dir = 'rev'; markCustom(); save(); renderSegments(); };
-    const lbl = el.querySelector('.lbl'); const upd = () => { lbl.textContent = `${seg.from}% → ${seg.to}%`; };
+    const lbl = el.querySelector('.lbl');
+    const upd = () => { const cs = state.settings.capture.seconds; lbl.textContent = 'del ' + seg.from + '% al ' + seg.to + '% (' + fmtSec(cs * (seg.to - seg.from) / 100) + ' grabados → ' + fmtSec(cs * (seg.to - seg.from) / 100 / (+seg.speed || 1)) + ' de video)'; };
     upd();
     el.querySelector('.from').oninput = (e) => { seg.from = +e.target.value; if (seg.from >= seg.to) seg.from = Math.max(0, seg.to - 5); e.target.value = seg.from; upd(); markCustom(); save(); updateTlInfo(); };
     el.querySelector('.to').oninput = (e) => { seg.to = +e.target.value; if (seg.to <= seg.from) seg.to = Math.min(100, seg.from + 5); e.target.value = seg.to; upd(); markCustom(); save(); updateTlInfo(); };
-    el.querySelector('.del').onclick = () => { if (segs.length <= 1) return toast('Tiene que quedar al menos un tramo'); segs.splice(i, 1); markCustom(); save(); renderSegments(); };
+    el.querySelector('.del').onclick = () => { if (segs.length <= 1) return toast('Tiene que quedar al menos una parte'); segs.splice(i, 1); markCustom(); save(); renderSegments(); };
     el.querySelector('.up').onclick = () => { if (i === 0) return; [segs[i - 1], segs[i]] = [segs[i], segs[i - 1]]; markCustom(); save(); renderSegments(); };
   });
   updateTlInfo();
 }
+// La barra de colores: cómo queda el video final, parte por parte (el ancho es lo que dura cada una).
 function updateTlInfo() {
   const s = state.settings; const d = finalDuration(s.timeline, s.capture.seconds);
-  $('tlInfo').textContent = `Grabación de ${s.capture.seconds}s → video final de ~${fmtSec(d)}${s.timeline.reverse ? ' (incluye el reverso)' : ''}.`;
+  $('tlInfo').textContent = 'Graba ' + s.capture.seconds + ' s → el video final dura ' + fmtSec(d) + (d > 30 ? ' (largo: tarda más en editarse; lo ideal es 15 a 25 s)' : '');
+  const bar = $('tlBar'); bar.innerHTML = '';
+  for (const p of expandTimeline(s.timeline)) {
+    const secs = s.capture.seconds * (p.to - p.from) / p.speed;
+    const el = document.createElement('div'); el.className = passKind(p); el.style.flex = secs.toFixed(2) + ' 0 0';
+    el.innerHTML = '<span>' + (p.dir === 'rev' ? '◀ ' : '') + p.speed + 'x</span><span>' + fmtSec(secs) + '</span>';
+    bar.appendChild(el);
+    if (p.hold) { const h = document.createElement('div'); h.className = 'hold'; h.style.flex = p.hold + ' 0 0'; h.textContent = '⏸'; bar.appendChild(h); }
+  }
   renderMusicList();
 }
 
 // ---------- configuración (resto) ----------
+// Fila de opciones para elegir una (la elegida queda en turquesa).
+function chips(box, items, get, set) {
+  const draw = () => { box.innerHTML = ''; for (const [v, name] of items) { const b = document.createElement('button'); b.className = 'chip' + (get() === v ? ' on' : ''); b.textContent = name; b.onclick = () => { set(v); draw(); }; box.appendChild(b); } };
+  draw();
+  return draw;
+}
+let updateTestInfo = () => {};
 function bindSettings() {
   const s = state.settings;
   $('tlReverse').onchange = (e) => { s.timeline.reverse = e.target.checked; markCustom(); save(); updateTlInfo(); };
-  $('tlSmooth').onchange = (e) => { s.timeline.smooth = e.target.checked; save(); };
-  $('btnAddSegment').onclick = () => { s.timeline.segments.push({ speed: 1, dir: 'fwd', from: 0, to: 100 }); markCustom(); save(); renderSegments(); };
+  // (la parte nueva sigue desde donde terminó la anterior: así se arma "rápido, lento, rápido" de una pasada)
+  $('btnAddSegment').onclick = () => { const segs = s.timeline.segments, last = segs[segs.length - 1]; const from = last && +last.to < 100 ? +last.to : 0; segs.push({ speed: 1, dir: 'fwd', from, to: 100 }); markCustom(); save(); renderSegments(); };
 
-  // efectos
-  const fxBox = $('effectChips');
-  const renderFx = () => { fxBox.innerHTML = ''; for (const e of EFFECTS) { const b = document.createElement('button'); b.className = 'chip' + (s.effects.type === e.id ? ' on' : ''); b.textContent = e.name; b.onclick = () => { s.effects.type = e.id; save(); renderFx(); drawOverlayPreview(); }; fxBox.appendChild(b); } };
-  renderFx();
-  const lookBox = $('lookChips');
-  const renderLooks = () => { lookBox.innerHTML = ''; for (const l of LOOKS) { const b = document.createElement('button'); b.className = 'chip' + ((s.look || 'none') === l.id ? ' on' : ''); b.textContent = l.name; b.onclick = () => { s.look = l.id; save(); renderLooks(); drawOverlayPreview(); }; lookBox.appendChild(b); } };
-  renderLooks();
-  $('fxIntensity').value = s.effects.intensity; $('fxIntensity').oninput = (e) => { s.effects.intensity = +e.target.value; save(); drawOverlayPreview(); };
+  // efectos y color
+  const fxBoxes = () => { const t = s.effects.type; $('fxIntensityBox').classList.toggle('hidden', t === 'none'); $('fxColorBox').classList.toggle('hidden', t !== 'hearts' && t !== 'mix'); };
+  chips($('effectChips'), EFFECTS.map((e) => [e.id, e.name]), () => s.effects.type, (v) => { s.effects.type = v; save(); fxBoxes(); drawOverlayPreview(); });
+  chips($('fxIntensityChips'), [[1, 'Poco'], [2, 'Normal'], [3, 'Mucho']], () => +s.effects.intensity || 2, (v) => { s.effects.intensity = v; save(); drawOverlayPreview(); });
+  chips($('lookChips'), LOOKS.map((l) => [l.id, l.name]), () => s.look || 'none', (v) => { s.look = v; save(); drawOverlayPreview(); });
   $('fxColor').value = s.effects.color; $('fxColor').oninput = (e) => { s.effects.color = e.target.value; save(); drawOverlayPreview(); };
+  fxBoxes();
 
-  // superposición: texto, adornos y marco (todo junto)
+  // texto, adornos y marco (todo junto). Texto vacío = sin texto; marco elegido = marco puesto.
   const o = s.overlay;
-  const parts0 = overlayParts(o);
-  o.textOn = parts0.text; o.imageOn = parts0.image; o.stickers = parts0.stickers;
-  const showParts = () => { $('overlayText').classList.toggle('hidden', !o.textOn); $('ovTextOn').checked = !!o.textOn; $('ovImageOn').checked = !!o.imageOn; };
-  const changed = () => { syncOverlayMode(); save(); showParts(); drawOverlayPreview(); };
-  showParts();
-  $('ovTextOn').onchange = (e) => { o.textOn = e.target.checked; changed(); };
-  $('ovImageOn').onchange = (e) => { o.imageOn = e.target.checked; if (o.imageOn && !o.imageId) toast('Elegí el PNG del marco'); changed(); };
-  $('ovText').value = o.text; $('ovText').oninput = (e) => { o.text = e.target.value; if (!o.textOn && o.text.trim()) o.textOn = true; changed(); };
-  const fsel = $('ovFont'); fsel.innerHTML = FONTS.map(f => `<option value="${f.id}">${f.label}</option>`).join(''); fsel.value = o.font;
+  const changed = () => { syncOverlayMode(); save(); $('overlayText').classList.toggle('hidden', !o.textOn); drawOverlayPreview(); };
+  $('overlayText').classList.toggle('hidden', !o.textOn);
+  $('ovText').value = o.text; $('ovText').oninput = (e) => { o.text = e.target.value; changed(); };
   const fontBox = $('ovFontChips');
-  const renderFonts = () => { fontBox.innerHTML = ''; for (const f of FONTS) { const b = document.createElement('button'); b.className = 'chip' + (o.font === f.id ? ' on' : ''); b.textContent = f.id === 'system-ui' ? 'Simple' : f.id; b.style.fontFamily = `"${f.id}", system-ui`; b.onclick = () => { o.font = f.id; fsel.value = f.id; renderFonts(); changed(); }; fontBox.appendChild(b); } };
+  const renderFonts = () => { fontBox.innerHTML = ''; for (const f of FONTS) { const b = document.createElement('button'); b.className = 'chip' + (o.font === f.id ? ' on' : ''); b.textContent = f.id === 'system-ui' ? 'Simple' : f.id; b.style.fontFamily = '"' + f.id + '", system-ui'; b.onclick = () => { o.font = f.id; renderFonts(); changed(); }; fontBox.appendChild(b); } };
   renderFonts();
-  fsel.onchange = (e) => { o.font = e.target.value; renderFonts(); changed(); };
   $('ovSize').value = o.size; $('ovSize').oninput = (e) => { o.size = +e.target.value; changed(); };
-  const colorBox = $('ovColorChips');
-  const renderColors = () => { colorBox.innerHTML = ''; for (const col of TEXT_COLORS) { const b = document.createElement('button'); b.className = 'chip' + ((o.color || '').toLowerCase() === col ? ' on' : ''); b.style.background = col; b.title = col; b.onclick = () => { o.color = col; $('ovColor').value = col; renderColors(); changed(); }; colorBox.appendChild(b); } };
-  renderColors();
-  $('ovColor').value = o.color; $('ovColor').oninput = (e) => { o.color = e.target.value; renderColors(); changed(); };
-  $('ovShadow').checked = o.shadow; $('ovShadow').onchange = (e) => { o.shadow = e.target.checked; changed(); };
-  $('ovStroke').checked = o.stroke; $('ovStroke').onchange = (e) => { o.stroke = e.target.checked; changed(); };
+  // colores: los de siempre + "Otro" (abre el selector del teléfono)
+  const colorBox = $('ovColorChips'), picker = $('ovColor');
+  const markColors = () => { const cur = (o.color || '').toLowerCase(); colorBox.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c.dataset.col ? c.dataset.col === cur : !TEXT_COLORS.includes(cur))); };
+  for (const col of TEXT_COLORS) { const b = document.createElement('button'); b.className = 'chip'; b.dataset.col = col; b.style.background = col; b.title = col; b.onclick = () => { o.color = col; picker.value = col; markColors(); changed(); }; colorBox.appendChild(b); }
+  const other = document.createElement('label'); other.className = 'chip other'; other.textContent = '🎨 Otro';
+  picker.classList.remove('hidden'); other.appendChild(picker); colorBox.appendChild(other);
+  picker.value = o.color; picker.oninput = (e) => { o.color = e.target.value; markColors(); changed(); };
+  markColors();
+  chips($('ovHlChips'), [['none', 'Nada'], ['shadow', 'Sombra'], ['stroke', 'Borde'], ['both', 'Los dos']],
+    () => (o.shadow && o.stroke ? 'both' : o.shadow ? 'shadow' : o.stroke ? 'stroke' : 'none'),
+    (v) => { o.shadow = v === 'shadow' || v === 'both'; o.stroke = v === 'stroke' || v === 'both'; changed(); });
   // adornos
   const stBox = $('stickerChips');
   for (const em of STICKERS) { const b = document.createElement('button'); b.className = 'chip'; b.textContent = em; b.onclick = () => addSticker({ emoji: em }); stBox.appendChild(b); }
@@ -822,81 +1037,163 @@ function bindSettings() {
   $('ovSelSize').oninput = (e) => { const st = stickerById(ovSel); if (st) { st.size = +e.target.value / 100; save(); drawOverlayPreview(); } };
   $('ovSelDel').onclick = () => removeSticker(ovSel);
   // marco de pantalla completa
+  const updateImageInfo = async () => { const a = o.imageOn && o.imageId ? await db.get('assets', o.imageId) : null; $('ovImageInfo').textContent = a ? 'Marco puesto: ' + a.name : 'Sin marco'; $('btnImageDel').classList.toggle('hidden', !a); };
   $('ovImageFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
     if (o.imageId && !assetInProfiles(o.imageId)) { try { await db.del('assets', o.imageId); } catch (err) { /* */ } }
     const id = db.uid(); await db.put('assets', { id, kind: 'image', name: f.name, blob: f, created: Date.now() });
     o.imageId = id; o.imageOn = true; e.target.value = ''; updateImageInfo(); changed();
   };
-  const updateImageInfo = async () => { const a = o.imageId ? await db.get('assets', o.imageId) : null; $('ovImageInfo').textContent = a ? `Marco: ${a.name} (${fmtBytes(a.blob.size)})` : 'Todavía no elegiste un marco.'; };
+  $('btnImageDel').onclick = async () => {
+    const id = o.imageId; o.imageOn = false; o.imageId = null;
+    if (id && !assetInProfiles(id)) { try { await db.del('assets', id); } catch (err) { /* */ } }
+    updateImageInfo(); changed();
+  };
   updateImageInfo();
   bindOverlayDrag();
 
   // música
   $('musicFile').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
-  const mm = $('musicModeChips');
-  const renderMm = () => { mm.innerHTML = ''; for (const [id, name] of [['random', 'Al azar'], ['sequence', 'En orden']]) { const b = document.createElement('button'); b.className = 'chip' + (s.music.mode === id ? ' on' : ''); b.textContent = name; b.onclick = () => { s.music.mode = id; save(); renderMm(); }; mm.appendChild(b); } };
-  renderMm();
   $('musicBeat').checked = s.music.beatSync !== false; $('musicBeat').onchange = (e) => { s.music.beatSync = e.target.checked; save(); };
-  $('musicFadeIn').checked = s.music.fadeIn; $('musicFadeIn').onchange = (e) => { s.music.fadeIn = e.target.checked; save(); };
-  $('musicFadeOut').checked = s.music.fadeOut; $('musicFadeOut').onchange = (e) => { s.music.fadeOut = e.target.checked; save(); };
 
-  // grabación y salida
-  const bindRange = (id, obj, key, after) => { const el = $(id); el.value = obj[key]; const lbl = document.createElement('span'); lbl.className = 'small muted'; lbl.textContent = ` ${obj[key]}`; el.parentElement.querySelector('span').appendChild(lbl); el.oninput = (e) => { obj[key] = +e.target.value; lbl.textContent = ` ${obj[key]}`; save(); after && after(); }; };
-  bindRange('capSeconds', s.capture, 'seconds', updateTlInfo);
+  // duración y arranque
+  const bindRange = (id, obj, key, after) => { const el = $(id); el.value = obj[key]; const lbl = document.createElement('b'); lbl.textContent = ' ' + obj[key]; el.parentElement.querySelector('span').appendChild(lbl); el.oninput = (e) => { obj[key] = +e.target.value; lbl.textContent = ' ' + obj[key]; save(); after && after(); }; };
+  bindRange('capSeconds', s.capture, 'seconds', renderSegments);
   bindRange('capCountdown', s.capture, 'countdown');
-  bindRange('outMbps', s.output, 'mbps');
-  bindRange('outOrigMbps', s.output, 'originalMbps');
-  // placa final
-  const updateEc = async () => { const a = s.endCard.imageId ? await db.get('assets', s.endCard.imageId) : null; $('ecInfo').textContent = a ? `Placa final: ${a.name}` : 'Todavía no elegiste la imagen de la placa final.'; $('ecOn').checked = !!s.endCard.enabled; };
-  $('ecOn').checked = !!s.endCard.enabled; $('ecOn').onchange = (e) => { s.endCard.enabled = e.target.checked; save(); };
-  bindRange('ecSeconds', s.endCard, 'seconds');
+  $('capReady').value = s.capture.readyText; $('capReady').oninput = (e) => { s.capture.readyText = e.target.value; save(); };
+  $('capMotion').checked = !!s.capture.motionStart; $('capMotion').onchange = (e) => enableMotion(e.target.checked);
+  $('capMotionSens').value = s.capture.motionSensitivity || 'media'; $('capMotionSens').onchange = (e) => { s.capture.motionSensitivity = e.target.value; save(); };
+  $('capMotionSensBox').classList.toggle('hidden', !s.capture.motionStart);
+  // cierre con logo
+  const updateEc = async () => { const a = s.endCard.enabled && s.endCard.imageId ? await db.get('assets', s.endCard.imageId) : null; $('ecInfo').textContent = a ? 'Cierre puesto: ' + a.name : 'Sin cierre'; $('btnEcDel').classList.toggle('hidden', !a); };
   $('ecFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
     if (s.endCard.imageId && !assetInProfiles(s.endCard.imageId)) { try { await db.del('assets', s.endCard.imageId); } catch (err) { /* */ } }
     const id = db.uid(); await db.put('assets', { id, kind: 'image', name: f.name, blob: f, created: Date.now() });
     s.endCard.imageId = id; s.endCard.enabled = true; state.endCardImage = null; save(); updateEc(); e.target.value = '';
   };
+  $('btnEcDel').onclick = async () => {
+    const id = s.endCard.imageId; s.endCard.enabled = false; s.endCard.imageId = null; state.endCardImage = null;
+    if (id && !assetInProfiles(id)) { try { await db.del('assets', id); } catch (err) { /* */ } }
+    save(); updateEc();
+  };
   updateEc();
-  $('capReady').value = s.capture.readyText; $('capReady').oninput = (e) => { s.capture.readyText = e.target.value; save(); };
-  $('capMotion').checked = !!s.capture.motionStart; $('capMotion').onchange = (e) => enableMotion(e.target.checked);
-  $('capMotionSens').value = s.capture.motionSensitivity || 'media'; $('capMotionSens').onchange = (e) => { s.capture.motionSensitivity = e.target.value; save(); };
-  $('capFps').value = String(s.capture.fps); $('capFps').onchange = (e) => { s.capture.fps = +e.target.value; save(); };
-  $('capRes').value = s.capture.res; $('capRes').onchange = (e) => { s.capture.res = e.target.value; save(); };
-  $('outRes').value = s.output.res; $('outRes').onchange = (e) => { s.output.res = e.target.value; save(); };
-  $('outSaveGallery').checked = s.output.saveToGallery; $('outSaveGallery').onchange = (e) => { s.output.saveToGallery = e.target.checked; save(); };
-  $('outSaveOriginal').checked = s.output.saveOriginal; $('outSaveOriginal').onchange = (e) => { s.output.saveOriginal = e.target.checked; save(); };
+
+  // este teléfono (avanzado): calidad = cámara + video final + peso, todo junto
+  chips($('qualityChips'), [['720', 'Normal'], ['1080', 'Alta (pesa más y tarda más)']], () => (s.output.res === '1080' ? '1080' : '720'), (v) => { s.output.res = v; s.capture.res = v; s.output.mbps = v === '1080' ? 10 : 5; save(); });
+  chips($('facingChips'), [['environment', 'Trasera'], ['user', 'Frontal (selfie)']], () => (s.capture.facing === 'user' ? 'user' : 'environment'), (v) => { s.capture.facing = v; save(); });
+  $('capFps60').checked = +s.capture.fps >= 60; $('capFps60').onchange = (e) => { s.capture.fps = e.target.checked ? 60 : 30; save(); };
+  chips($('resultSecChips'), [[30, '30 s'], [60, '1 minuto'], [120, '2 minutos'], [0, 'Nunca']], () => +s.output.resultSeconds || 0, (v) => { s.output.resultSeconds = v; save(); });
+  chips($('idleSecChips'), [[60, '1 minuto'], [120, '2 minutos'], [300, '5 minutos'], [0, 'Nunca']], () => +s.output.idleSeconds || 0, (v) => { s.output.idleSeconds = v; save(); touch(); });
   $('outAutoShare').checked = s.output.autoShare; $('outAutoShare').onchange = (e) => { s.output.autoShare = e.target.checked; save(); };
 
-  // video de prueba
+  // liberar espacio: solo lo que ya se compartió o lo que quedó sin editar (nunca los editados sin compartir)
+  const cleanup = async (pick, what) => {
+    const vids = (await db.all('videos')).filter(pick);
+    if (!vids.length) return toast('No hay ' + what + ' para borrar');
+    if (!confirm('¿Borrar ' + vids.length + ' ' + what + ' de este teléfono? Fijate antes que ya estén en Drive o donde los mandaste. No se puede deshacer.')) return;
+    for (const v of vids) await db.del('videos', v.id);
+    toast('Listo: se borraron ' + vids.length); checkSupport(); renderSummary();
+  };
+  $('btnCleanShared').onclick = () => cleanup((v) => sharedIds.has(v.id), 'videos ya compartidos');
+  $('btnCleanOriginals').onclick = () => cleanup((v) => v.kind === 'original', 'videos sin editar');
+
+  // probar cómo queda
   $('testVideoFile').onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
     busy('Preparando el video de prueba…', 0);
     try {
-      const info = await normalizeClip(f, { fps: s.capture.fps, res: s.capture.res, maxSeconds: 20, onProgress: (p) => busy('Preparando el video de prueba…', p) });
+      const info = await normalizeClip(f, { fps: s.capture.fps, res: s.capture.res, maxSeconds: 30, onProgress: (p) => busy('Preparando el video de prueba…', p) });
       await db.put('assets', { id: 'testclip', kind: 'testclip', name: f.name, created: Date.now(), ...info });
+      state.lastClip = null; // (se eligió un video a propósito: la prueba usa ese)
       updateTestInfo();
       toast('Video de prueba listo');
     } catch (err) { console.error(err); toast('No se pudo usar ese video: ' + (err.message || err), 5000); }
     busy(false); e.target.value = '';
   };
-  const updateTestInfo = async () => { const a = await db.get('assets', 'testclip'); $('testVideoInfo').textContent = a ? `Video de prueba: ${a.name} (${fmtSec(a.seconds)})` : state.lastClip ? 'Se usará la última grabación.' : 'No hay video de prueba ni grabación todavía.'; };
+  updateTestInfo = async () => { const a = await db.get('assets', 'testclip'); $('testVideoInfo').textContent = state.lastClip ? 'Se prueba con la última grabación.' : a ? 'Video de prueba: ' + a.name + ' (' + fmtSec(a.seconds) + ')' : 'Se prueba con un video de ejemplo. Para usar uno tuyo de una 360 real, tocá “usar otro video”.'; };
   updateTestInfo();
   $('btnPreview').onclick = preview;
-  $('btnPreviewHome').onclick = preview;
 }
 
+// "Probar cómo queda": edita un video con lo que está elegido (velocidades, música, texto, efectos) sin guardarlo.
+// Usa la última grabación; si no hay, el video que se eligió; y si tampoco, un video de ejemplo que arma la app.
 async function preview() {
   let clip = state.lastClip;
   if (!clip) { const a = await db.get('assets', 'testclip'); if (a) clip = a; }
-  if (!clip) return toast('Primero grabá un video o elegí un video de prueba en Configuración → 2.', 4000);
+  if (!clip) clip = await demoClip();
+  if (!clip) return;
   await processClip(clip, 'preview');
+}
+// Video de ejemplo: una figura girando sobre la plataforma con un reloj en pantalla, del mismo largo que la grabación,
+// para ver cuánto va rápido y cuánto lento. Se arma una vez (tarda lo que dura) y queda guardado.
+function drawDemo(ctx, t, total) {
+  const W = 720, H = 1280, a = t * Math.PI * 2 / 5; // una vuelta cada 5 s
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#24103f'); g.addColorStop(1, '#0c0c1c');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (let i = 0; i < 14; i++) { // luces del fondo que pasan al girar
+    const x = (((i * 173 + a * 230) % (W + 200)) + W + 200) % (W + 200) - 100, y = 180 + (i * 97) % 520, r = 26 + (i * 13) % 40;
+    ctx.fillStyle = ['#ff3d7f55', '#7fd8ff55', '#ffd23f55', '#b79cff55'][i % 4]; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = '#2a2a44'; ctx.beginPath(); ctx.ellipse(W / 2, 1010, 250, 60, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = 6; ctx.beginPath(); ctx.ellipse(W / 2, 1010, 250, 60, 0, 0, Math.PI * 2); ctx.stroke();
+  const k = Math.cos(a), front = Math.sin(a) > 0;
+  const prop = () => { ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.arc(W / 2 + Math.sin(a + 1.2) * 210, 560 + Math.cos(a + 1.2) * 26, 34, 0, Math.PI * 2); ctx.fill(); };
+  if (!front) prop();
+  ctx.save(); ctx.translate(W / 2, 0); ctx.scale(0.55 + 0.45 * Math.abs(k), 1);
+  ctx.fillStyle = '#ff3d7f'; ctx.beginPath(); ctx.moveTo(-70, 560); ctx.lineTo(70, 560); ctx.lineTo(150, 990); ctx.lineTo(-150, 990); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f2c9a0'; ctx.beginPath(); ctx.arc(0, 480, 74, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#3b2314'; ctx.beginPath(); ctx.arc(0, 462, 78, Math.PI, 0); ctx.fill();
+  ctx.strokeStyle = '#f2c9a0'; ctx.lineWidth = 30; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-70, 600); ctx.lineTo(-170 * k, 520 - 70 * Math.sin(a * 2)); ctx.moveTo(70, 600); ctx.lineTo(170 * k, 520 + 70 * Math.sin(a * 2)); ctx.stroke();
+  ctx.restore();
+  if (front) prop();
+  ctx.fillStyle = '#000a'; ctx.beginPath(); ctx.roundRect(W / 2 - 170, 70, 340, 150, 30); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '900 96px system-ui, sans-serif';
+  ctx.fillText(t.toFixed(1).replace('.', ',') + ' s', W / 2, 150);
+  ctx.font = '700 34px system-ui, sans-serif'; ctx.fillStyle = '#c9c9d6'; ctx.fillText('VIDEO DE EJEMPLO', W / 2, 1130);
+  ctx.fillStyle = '#ffffff33'; ctx.fillRect(60, 1180, W - 120, 14); ctx.fillStyle = '#fff'; ctx.fillRect(60, 1180, (W - 120) * Math.min(1, t / total), 14);
+}
+async function demoClip() {
+  const secs = state.settings.capture.seconds;
+  const saved = await db.get('assets', 'democlip').catch(() => null);
+  if (saved && saved.blob && Math.abs(saved.seconds - secs) < 0.6) return saved;
+  const msg = 'Armando el video de ejemplo (' + secs + ' s, una sola vez)…';
+  busy(msg, 0);
+  const c = document.createElement('canvas'); c.width = 720; c.height = 1280;
+  const ctx = c.getContext('2d');
+  const v = document.createElement('video'); v.muted = true; v.playsInline = true;
+  v.style.cssText = 'position:fixed;left:0;top:0;width:4px;height:4px;opacity:.01;pointer-events:none';
+  document.body.appendChild(v);
+  let raf = 0, base = performance.now();
+  const loop = () => { drawDemo(ctx, (performance.now() - base) / 1000, secs); raf = requestAnimationFrame(loop); };
+  try {
+    loop();
+    v.srcObject = c.captureStream(30);
+    await v.play();
+    for (let i = 0; i < 40 && !v.videoWidth; i++) await wait(50);
+    base = performance.now();
+    const clip = await recordClip(v, { seconds: secs, fps: 30, onProgress: (p) => busy(msg, p) });
+    const rec = { id: 'democlip', kind: 'democlip', name: 'Video de ejemplo', created: Date.now(), ...clip };
+    await db.put('assets', rec).catch(() => {});
+    return rec;
+  } catch (e) {
+    console.error(e);
+    toast('No se pudo armar el video de ejemplo: grabá uno o tocá “usar otro video”.', 5000);
+    return null;
+  } finally {
+    cancelAnimationFrame(raf);
+    try { v.srcObject.getTracks().forEach((t) => t.stop()); } catch (e) { /* */ }
+    v.remove();
+    busy(false);
+  }
 }
 
 // ---------- galería ----------
 let galleryUrls = [];
 let galleryVids = [];
 let selecting = false;
+let galKind = 'edited'; // qué se ve: los editados o los que quedaron sin editar
 const selected = new Set();
 // Videos ya compartidos (se recuerda aunque la app se cierre): así se sabe cuáles faltan subir.
 const SHARED_KEY = 'booth360.shared.v1';
@@ -920,7 +1217,7 @@ function updateSelBar() {
   $('btnGalSelect').classList.toggle('hidden', selecting || !galleryVids.length);
   const inBatches = batches.length > 0;
   $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length} videos)`
-    : selected.size ? `Compartir ${selected.size} video(s)` : 'Elegí los videos';
+    : selected.size ? (selected.size === 1 ? 'Compartir 1 video' : `Compartir ${selected.size} videos`) : 'Tocá los videos que quieras';
   $('btnGalShare').disabled = !inBatches && !selected.size;
   $('btnGalAll').classList.toggle('hidden', inBatches);
   $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < galleryVids.length ? 'Los que faltan' : 'Todos';
@@ -947,7 +1244,8 @@ async function shareSelected() {
   const files = vids.map((v) => new File([v.blob], v.name + '.mp4', { type: 'video/mp4' }));
   if (navigator.share) {
     if (navigator.canShare && !navigator.canShare({ files })) { toast('Este teléfono no deja compartir estos videos juntos: abrilos de a uno y usá Compartir.', 6000); updateSelBar(); return; }
-    try { await navigator.share({ files }); } catch (e) {
+    try { sharing = true; await navigator.share({ files }); sharing = false; touch(); } catch (e) {
+      sharing = false; touch();
       updateSelBar();
       if (e.name !== 'AbortError') { console.warn(e); toast('No se pudo compartir esta tanda. Tocá de nuevo para reintentar.', 6000); }
       return;
@@ -963,20 +1261,48 @@ async function shareSelected() {
   batchAt++;
   if (batchAt >= batches.length) { toast('Listo: se compartieron todos. Siguen guardados en la galería.', 5000); setSelecting(false); } else { toast(`Tanda ${batchAt} lista. Tocá el botón para la siguiente.`, 4000); updateSelBar(); }
 }
+// Editar un video que no está editado: uno de la galería ("Sin editar") o uno del teléfono. Le aplica todo lo del
+// evento elegido (velocidades, efectos, texto, marco, música) y lo guarda en la galería como editado.
+async function editVideo(src) {
+  const s = state.settings;
+  let clip;
+  const raw = src.rec && src.rec.kind === 'raw' && src.rec.fps ? src.rec : null;
+  if (raw) clip = { blob: raw.blob, fps: raw.fps, seconds: raw.duration, width: raw.width, height: raw.height, frames: raw.frames };
+  else {
+    busy('Preparando el video…', 0);
+    try { clip = await normalizeClip(src.blob, { fps: s.capture.fps, res: s.capture.res, maxSeconds: 60, onProgress: (p) => busy('Preparando el video…', p) }); }
+    catch (e) { console.error(e); busy(false); toast('No se pudo usar ese video: ' + (e.message || e), 6000); return; }
+    busy(false);
+  }
+  $('resultVideo').pause();
+  await processClip(clip, 'edit', { rawId: raw ? raw.id : null });
+}
 function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
   releaseGallery();
   const list = $('galleryList'); list.innerHTML = '';
-  const vids = (await db.all('videos')).sort((a, b) => b.created - a.created);
+  const all = (await db.all('videos')).sort((a, b) => b.created - a.created);
+  const nOrig = all.filter((v) => v.kind !== 'edited').length, nEd = all.length - nOrig;
+  if (galKind === 'original' && !nOrig) galKind = 'edited';
+  const vids = all.filter((v) => (v.kind !== 'edited') === (galKind === 'original'));
   galleryVids = vids;
   for (const id of [...selected]) if (!vids.some((v) => v.id === id)) selected.delete(id);
   const u = await db.usage();
-  $('storageInfo').textContent = `${vids.length} video(s) · ${fmtBytes(vids.reduce((a, v) => a + (v.size || 0), 0))}${u ? ` · espacio usado por la app ${fmtBytes(u.usage || 0)}` : ''}${vids.length ? ' · tocá un video para verlo, compartirlo o borrarlo' : ''}`;
+  const low = u && u.quota && (u.usage || 0) / u.quota > 0.8;
+  const info = $('storageInfo');
+  info.textContent = (nEd === 1 ? '1 video' : nEd + ' videos') + (low ? ' · ⚠ queda poco lugar: compartí y borrá videos viejos' : '');
+  info.title = `${fmtBytes(all.reduce((a, v) => a + (v.size || 0), 0))}${u ? ` · espacio usado por la app ${fmtBytes(u.usage || 0)}` : ''}`;
+  info.classList.toggle('warnText', !!low);
+  const kb = $('galKindChips');
+  kb.classList.toggle('hidden', !nOrig);
+  kb.innerHTML = '';
+  for (const [k, name] of [['edited', 'Editados (' + nEd + ')'], ['original', 'Sin editar (' + nOrig + ')']]) { const b = document.createElement('button'); b.className = 'chip' + (galKind === k ? ' on' : ''); b.textContent = name; b.onclick = () => { if (galKind === k) return; galKind = k; setSelecting(false); renderGallery(); }; kb.appendChild(b); }
+  $('galHelp').classList.toggle('hidden', !vids.length);
   if (!vids.length) { list.innerHTML = '<p class="muted">Todavía no hay videos guardados. Los que grabes aparecen acá.</p>'; setSelecting(false); return; }
   for (const v of vids) {
     const el = document.createElement('button'); el.className = 'gitem';
     const d = new Date(v.created); const p2 = (n) => String(n).padStart(2, '0');
-    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'original' ? '<span class="tag">original</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtSec(v.duration || 0)}</span>`;
+    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);
@@ -986,15 +1312,73 @@ async function renderGallery() {
       if (selecting) { if (batches.length) return; selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
-      state.viewing.id = v.id;
-      $('resultInfo').textContent = `${v.name} · ${d.toLocaleString()} · ${fmtBytes(v.size || 0)}`;
-      $('btnAgain').textContent = 'Volver a la galería';
+      state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v;
+      $('btnEditThis').classList.toggle('hidden', v.kind === 'edited');
+      $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}`;
     };
   }
   updateSelBar();
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// ---------- cuidar la batería: cerrar el resultado solo y pantalla en descanso ----------
+// Sin tocar nada: (1) el video del resultado deja de reproducirse y se vuelve al inicio (o a la cámara si se graba
+// con el giro); (2) pasado más tiempo, la pantalla queda negra y trabada hasta deslizar: se apaga la cámara y no hay
+// nada moviéndose. No bloquea el teléfono. En pantallas OLED (la mayoría de los iPhone desde el X) lo negro casi no gasta.
+let lastTouch = Date.now();
+let sharing = false;
+let idleOn = false;
+const working = () => recording || !!state.abort || !$('busy').classList.contains('hidden') || sharing;
+function touch() { lastTouch = Date.now(); }
+function giroActivo() { return !!state.settings.capture.motionStart && !motionPaused; }
+function closeResultIfIdle() {
+  const secs = +state.settings.output.resultSeconds || 0;
+  if (!secs || !$('screen-result').classList.contains('active') || state.resultFrom === 'preview' || working()) return;
+  if (Date.now() - lastTouch < secs * 1000) return;
+  $('resultVideo').pause();
+  if (state.resultFrom === 'gallery') { renderGallery(); show('screen-gallery'); }
+  else if (giroActivo()) goRecord(); // (con el giro, queda lista para el próximo)
+  else { show('screen-home'); renderSummary(); }
+}
+function setIdle(on) {
+  if (on === idleOn) return;
+  idleOn = on;
+  $('idle').classList.toggle('hidden', !on);
+  if (on) {
+    $('idleName').textContent = 'Booth 360 · ' + (state.settings.profileName || '');
+    $('idleKnob').style.transform = '';
+    try { $('resultVideo').pause(); } catch (e) { /* */ }
+    if (state.previewPlayer) { try { state.previewPlayer.src.stop(); } catch (e) { /* */ } }
+    // la cámara es lo que más gasta: se apaga, salvo que se esté esperando el giro de la plataforma
+    const enCamara = $('screen-record').classList.contains('active');
+    if (!(enCamara && giroActivo())) { stopCamera(); if (enCamara) { show('screen-home'); renderSummary(); } }
+  } else {
+    touch();
+    if ($('screen-result').classList.contains('active')) $('resultVideo').play().catch(() => {});
+  }
+}
+function bindIdle() {
+  for (const ev of ['pointerdown', 'keydown', 'touchstart', 'input', 'click', 'change']) document.addEventListener(ev, () => { if (!idleOn) touch(); }, { capture: true, passive: true });
+  // el control Bluetooth también la despierta
+  document.addEventListener('keydown', () => { if (idleOn) setIdle(false); }, true);
+  setInterval(() => {
+    if (idleOn || working()) { if (working()) touch(); return; }
+    closeResultIfIdle();
+    const secs = +state.settings.output.idleSeconds || 0;
+    if (secs && Date.now() - lastTouch >= secs * 1000) setIdle(true);
+  }, 1000);
+  // deslizar para seguir
+  const slide = $('idleSlide'), knob = $('idleKnob');
+  let x0 = null, max = 0;
+  const move = (dx) => { knob.style.transform = 'translateX(' + Math.max(0, Math.min(max, dx)) + 'px)'; };
+  // (el movimiento y el final se escuchan en toda la pantalla: el dedo suele salirse de la barra al deslizar)
+  slide.addEventListener('pointerdown', (e) => { x0 = e.clientX; max = slide.clientWidth - knob.offsetWidth - 8; });
+  window.addEventListener('pointermove', (e) => { if (x0 !== null) move(e.clientX - x0); });
+  const end = (e) => { if (x0 === null) return; const dx = e.clientX - x0; x0 = null; if (dx >= max * 0.7) setIdle(false); else move(0); };
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', () => { if (x0 !== null) { x0 = null; move(0); } });
+}
 
 // ---------- arranque ----------
 async function init() {
@@ -1010,7 +1394,8 @@ async function init() {
     o.emoji = '';
     saveSettings(s);
   }
-  $('eventName').value = s.eventName; $('eventName').oninput = (e) => { s.eventName = e.target.value; save(); };
+  ensureProfile();
+  try { saveSettings(s); syncProfile(); } catch (e) { console.warn(e); }
   $('btnGoRecord').onclick = goRecord;
   const openSettings = (sec) => {
     show('screen-settings');
@@ -1018,22 +1403,43 @@ async function init() {
       document.querySelectorAll('#screen-settings details.card').forEach((d) => { d.open = d.id === sec; });
       const el = $(sec); if (el) setTimeout(() => el.scrollIntoView({ block: 'start' }), 30);
     }
+    updateTestInfo();
     drawOverlayPreview();
   };
-  $('btnSettings').onclick = () => openSettings(null);
-  document.querySelectorAll('.tile[data-sec]').forEach((t) => { t.onclick = () => openSettings(t.dataset.sec); });
-  $('btnHomePreview').onclick = () => openSettings('sec-overlay');
-  $('btnSettingsBack').onclick = () => { selectOverlayItem(null); show('screen-home'); renderSummary(); };
-  $('btnGallery').onclick = () => { renderGallery(); show('screen-gallery'); };
+  // "Preparar evento" se abre manteniéndolo apretado: es contra toques sin querer del personal, no una clave.
+  // (un click que no viene de un dedo —las pruebas automáticas— abre directo)
+  const lock = $('btnSettings');
+  let holdT = null, opened = false;
+  const holdEnd = () => { clearTimeout(holdT); holdT = null; lock.classList.remove('holding'); };
+  lock.addEventListener('pointerdown', () => { opened = false; lock.classList.add('holding'); holdT = setTimeout(() => { opened = true; holdEnd(); openSettings(null); }, 1500); });
+  for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) lock.addEventListener(ev, holdEnd);
+  lock.addEventListener('contextmenu', (e) => e.preventDefault());
+  lock.addEventListener('click', (e) => { if (!e.isTrusted) return openSettings(null); if (!opened) toast('Para preparar el evento, dejá el dedo apretado sobre ese botón'); opened = false; });
+  window.__boothPrepare = openSettings;
+  window.__boothPick = pickMusic; // (para las pruebas)
+  $('btnSettingsBack').onclick = () => { selectOverlayItem(null); $('eventName').blur(); show('screen-home'); renderSummary(); };
+  $('btnGallery').onclick = () => { galKind = 'edited'; renderGallery(); show('screen-gallery'); };
   $('btnGalSelect').onclick = () => setSelecting(true);
   $('btnGalDone').onclick = () => setSelecting(false);
   $('btnGalAll').onclick = selectAllOrNone;
   $('btnGalShare').onclick = shareSelected;
   $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); batches = []; releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
   const workBusy = () => recording || !!state.abort;
-  $('btnRecBack').onclick = () => { if (workBusy()) return toast('Esperá a que termine'); stopCamera(); show('screen-home'); renderSummary(); };
+  // La ✕ de la cámara: si está en la cuenta regresiva o grabando, cancela esa grabación (no se guarda nada).
+  $('btnRecBack').onclick = () => {
+    if (recording && !state.abort) { cancelRequested = true; stopRequested = true; $('recStatus').textContent = 'Cancelando…'; return; }
+    if (workBusy()) return toast('Esperá a que termine');
+    show('screen-home'); renderSummary();
+  };
   $('btnShutter').onclick = startCountdownAndRecord;
-  $('btnMotion').onclick = () => enableMotion(!s.capture.motionStart);
+  // En la cámara el botón del giro solo lo pone en pausa por un rato (no cambia lo que preparó el dueño).
+  $('btnMotion').onclick = async () => {
+    if (motionPaused) { // (al reanudar se vuelve a pedir el permiso del sensor: si el teléfono lo niega, sigue en pausa)
+      try { await askMotionPermission(); } catch (e) { toast(e.message + ' Se graba con el botón.', 5000); return; }
+    }
+    motionPaused = !motionPaused; motionArmed = true; updateMotionUi();
+    toast(motionPaused ? 'Giro en pausa: se graba con el botón' : 'Vuelve a arrancar sola al girar');
+  };
   // Control remoto Bluetooth (tipo teclado o de presentaciones): empieza a grabar, y mientras graba corta antes.
   // En la pantalla del resultado vuelve a la cámara ("Grabar otro").
   const REMOTE_KEYS = new Set(['Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowRight', 'ArrowLeft', 'PageUp', 'PageDown', 'MediaPlayPause']);
@@ -1048,40 +1454,35 @@ async function init() {
     } else if ($('screen-result').classList.contains('active') && state.resultFrom === 'record' && $('busy').classList.contains('hidden')) {
       e.preventDefault();
       $('btnAgain').click();
+    } else if ($('screen-home').classList.contains('active')) { // (después de que el resultado se cerró solo)
+      e.preventDefault();
+      goRecord();
     }
   });
-  $('btnFlip').onclick = async () => { if (workBusy()) return; s.capture.facing = s.capture.facing === 'environment' ? 'user' : 'environment'; save(); await goRecord(); };
   $('btnShare').onclick = () => state.viewing && shareBlob(state.viewing.blob, state.viewing.name + '.mp4');
   $('btnResultDelete').onclick = async () => {
     const v = state.viewing;
-    if (!v || !v.id || !confirm(`¿Borrar “${v.name}”? No se puede deshacer.`)) return;
+    if (!v || !v.id || !confirm('¿Borrar este video? No se puede deshacer.')) return;
     $('resultVideo').pause();
     await db.del('videos', v.id);
     renderGallery(); show('screen-gallery');
   };
-  $('btnSaveOriginal').onclick = async () => {
-    if (!state.lastClip) return;
-    const ready = state.originalReady;
-    if (ready && ready.clip === state.lastClip) { await shareBlob(ready.blob, ready.name, { button: 'btnSaveOriginal' }); return; }
-    busy('Comprimiendo el original…', 0);
-    try {
-      const orig = await compressClip(state.lastClip.blob, { mbps: s.output.originalMbps, res: s.output.res, onProgress: (p) => busy('Comprimiendo el original…', p) });
-      busy(false);
-      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'original', name: videoName('original'), blob: orig, size: orig.size, duration: state.lastClip.seconds });
-      state.originalReady = { clip: state.lastClip, blob: orig, name: videoName('original') + '.mp4' };
-      $('btnSaveOriginal').textContent = 'Compartir el original (listo)';
-      await shareBlob(orig, state.originalReady.name, { button: 'btnSaveOriginal' });
-    } catch (e) { busy(false); console.error(e); toast('No se pudo comprimir: ' + (e.message || e)); }
-  };
-  $('btnAgain').onclick = () => {
+  $('btnAgain').onclick = () => { $('resultVideo').pause(); goRecord(); };
+  $('btnEditThis').onclick = () => { const v = state.viewing; if (v && v.blob) editVideo({ blob: v.blob, rec: v.rec }); };
+  $('editFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) editVideo({ blob: f }); };
+  // ✕ del resultado: vuelve a donde se estaba (inicio después de grabar, galería, o la preparación si era una prueba).
+  $('btnResultBack').onclick = () => {
     $('resultVideo').pause();
-    if (state.resultFrom === 'record') goRecord();
-    else if (state.resultFrom === 'gallery') { renderGallery(); show('screen-gallery'); }
-    else show('screen-settings');
+    const from = state.resultFrom;
+    if (from === 'gallery') { renderGallery(); show('screen-gallery'); }
+    else if (from === 'preview') { show('screen-settings'); updateTestInfo(); }
+    else { show('screen-home'); renderSummary(); }
   };
-  $('btnResultBack').onclick = () => { $('resultVideo').pause(); stopCamera(); show('screen-home'); renderSummary(); };
   $('btnBusyCancel').onclick = () => { if (state.abort) state.abort.abort(); };
-  renderPresets(); renderSegments(); bindSettings(); bindProfiles(); renderMusicList(); renderSummary(); checkSupport();
+  const installed = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  $('homeHint').classList.toggle('hidden', installed);
+  bindIdle();
+  renderPresets(); renderSegments(); bindSettings(); bindProfiles(); renderMusicList(); renderSummary(); checkSupport(); updateMotionUi();
   window.__booth = state; // para depuración
 }
 

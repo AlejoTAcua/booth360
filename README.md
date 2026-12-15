@@ -24,20 +24,35 @@ Requisitos: iPhone con iOS 17 o superior (usa WebCodecs). También funciona en A
 
 Para probar en una computadora: `python3 -m http.server 8787` dentro de la carpeta y abrir `http://localhost:8787`.
 
-## Uso en el evento
+## Uso en el evento (lo que hace el personal)
 
-1. En **Inicio** escribí el nombre del evento (se usa para nombrar los archivos).
-2. **Grabar 360** → se abre la cámara trasera. Tocá el botón redondo: aparece el texto “¡Preparate!”, la cuenta regresiva y graba los segundos configurados (15 por defecto).
-3. La app edita el video al instante (ves el progreso en pantalla).
-4. En la pantalla de resultado:
-   - **Guardar en Fotos / Compartir**: abre la hoja de compartir del iPhone. Elegí **“Guardar video”** para dejarlo en Fotos (y después usás tu atajo de WhatsApp como siempre), o mandalo directo a WhatsApp desde ahí.
-   - **Guardar original (comprimido)**: guarda y comparte el video sin editar, recomprimido liviano (3 Mbps por defecto, ~5 MB por 15 s).
-   - **Grabar otro**: vuelve a la cámara.
-5. Los videos también quedan en la **Galería** de la app (dentro del teléfono) si está activado en Configuración → 6.
+1. En el **inicio** elegí el **evento de hoy** (arriba). Debajo se ve cómo va a quedar el video.
+2. **Grabar 360** → se abre la cámara. Tocá el botón redondo (**GRABAR**): aparece el cartel, la cuenta regresiva y graba los segundos preparados (15 de fábrica).
+3. La app edita el video al instante (se ve el avance en pantalla).
+4. En el resultado: **Compartir o guardar** (hoja de compartir del teléfono: “Guardar video”, WhatsApp, AirDrop), **Grabar otro** (vuelve a la cámara) o la **✕** (vuelve al inicio).
+5. Todos los videos quedan solos en **Galería y compartir**: el editado y también el original sin editar, achicado (pestañas “Editados” y “Sin editar”). “Compartir varios” los manda en tandas de 5.
 
-**Empezar al girar la plataforma** (opcional, apagado de fábrica): Configuración → 6 → "Empezar a grabar al girar la plataforma", con sensibilidad baja, media o alta. Usa el giroscopio del iPhone: cuando el brazo gira, arranca la cuenta regresiva y graba. Se vuelve a habilitar cuando la plataforma queda quieta 2 segundos. En la pantalla de grabar, el botón **🔄** muestra el estado (verde: listo; naranja: esperando que se detenga) y lo apaga o prende al toque, por si el sensor anda mal. El botón rojo funciona siempre. La primera vez el iPhone pide permiso para los sensores de movimiento.
+**Preparar evento** (lo usa el dueño antes de la fiesta): se abre dejando el dedo apretado sobre ese botón del inicio (un toque corto no lo abre, para que nadie cambie la preparación sin querer). Adentro: **Evento** (nombre, evento nuevo como copia, traer un `.evento360`, borrar), **Texto y marco**, **Música**, **Duración y velocidades**, **Efectos y color**, **Arranque** y **Este teléfono (avanzado)**. Todo lo que se cambia se guarda solo en el evento elegido. Arriba, **Probar cómo queda** edita un video con lo elegido sin guardarlo (la última grabación, un video tuyo con “usar otro video”, o un video de ejemplo que arma la app).
+
+**Empezar al girar la plataforma** (opcional, apagado de fábrica): Preparar evento → Arranque. Usa el giroscopio del teléfono: cuando el brazo gira, arranca la cuenta regresiva y graba; se vuelve a habilitar cuando la plataforma queda quieta 2 segundos. Con la opción prendida, en la cámara aparece un botón que lo pone **en pausa** por si arranca sola (no cambia lo preparado). El botón de grabar funciona siempre.
 
 **Control Bluetooth**: un control tipo teclado o de presentaciones (Enter, espacio, flechas o Página arriba/abajo) empieza la grabación en la pantalla de grabar; si lo apretás mientras graba, la corta antes (mínimo 1 segundo). En la pantalla del resultado vuelve a la cámara ("Grabar otro"). Los controles que solo mandan "subir volumen" (los de selfie más baratos) no sirven desde Safari.
+
+## Novedades (diciembre 2026)
+
+- **Pantallas nuevas, pensadas para el personal**: el inicio tiene solo el evento, **Grabar 360** y **Galería y compartir**. Todo lo demás pasó a **Preparar evento**, con seguro (hay que dejarlo apretado).
+- **Colores por función**: rosa = la acción de la pantalla (una sola), gris con borde = acciones comunes, texto subrayado = lo que se usa poco, rojo sin relleno = borrar, turquesa = lo que está elegido o prendido.
+- **Evento = perfil**: siempre hay un evento elegido y los cambios se guardan solos en él (ya no hay botón “Guardar”).
+- **Opciones juntadas**: sombra y borde → “Resalte”; “mostrar texto” → texto vacío = sin texto; marco y cierre con logo → “Elegir / Quitar”; resolución y peso → “Calidad Normal / Alta”. Quedaron fijas en su valor bueno: suavizado de la cámara lenta, fundidos de la música, canciones por turno, guardar en la galería.
+- **Duración y velocidades**: una barra de colores muestra cuánto dura cada parte rápida, normal o lenta del video final; estilo nuevo de una sola pasada (“Rápido, lento y rápido”) y “Armarlo a mi medida” (cuánto va rápido, cuánto lento y qué parte de la grabación usa cada una).
+- **Varios puntos por canción**: a cada canción completa la app le busca hasta 4 puntos fuertes (la parte con más energía, donde entra el estribillo o el ritmo, el arranque si ya es fuerte; `js/highlights.js`) y cada video usa uno distinto al azar, sin repetir hasta usarlos todos y sin poner la misma canción dos veces seguidas. Con 5 canciones son unas 20 opciones. En Música se ven sobre la onda, se escuchan, se mueven, se agregan o se quitan. `herramientas\armar-evento.js` hace lo mismo en la PC: un corte de 50 s por punto. (Instagram no publica sus puntos sugeridos: estos se calculan escuchando la canción.) Prueba: `test\puntos.js`.
+- **Para cuidar la batería** (Este teléfono, avanzado): el video del resultado se cierra solo si nadie toca nada (1 minuto de fábrica) y, si la app no se usa (2 minutos de fábrica), la pantalla queda negra y trabada con un candado hasta deslizar; se apaga la cámara (salvo que se esté esperando el giro) y el control Bluetooth o el giro la despiertan. No bloquea el teléfono. Prueba: `test\descanso.js`.
+- **Protección de los videos**: lo grabado se guarda en el teléfono antes de editarlo. Si la app se cierra o se bloquea la pantalla en medio de la edición, el video queda en Galería → Sin editar (marcado “sin terminar”), el inicio lo avisa y se termina con “Editar este video”. Mientras graba y edita, la app le pide al teléfono que no apague la pantalla.
+- **Editar un video después**: cualquier video sin editar de la galería, o uno elegido del teléfono (“Editar un video que tengo en el teléfono”, al pie de la galería), se edita con lo del evento elegido y queda guardado como editado.
+- **La ✕ de la cámara cancela** la cuenta regresiva o la grabación en curso (no se guarda nada). **La cámara no se cierra entre videos** (se apaga recién en el descanso), para que el iPhone no vuelva a pedir el permiso cada vez. Prueba: `test\proteccion.js`.
+- **El original sin editar se guarda siempre**, achicado, mientras se mira el resultado (no hace esperar).
+- **Este teléfono (avanzado)**: calidad, cámara trasera o frontal, cámara lenta más fluida (graba a 60 cuadros si el teléfono puede: es lo que hace que la cámara lenta no salte), compartir sola y liberar espacio. Queda guardado en el teléfono y no cambia con el evento.
+- Pruebas: `test\recorrido.js` (capturas y medidas de todas las pantallas) y `test\migracion.js` (configuraciones viejas).
 
 ## Novedades (noviembre 2026)
 

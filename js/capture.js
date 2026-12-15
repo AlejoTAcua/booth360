@@ -19,7 +19,13 @@ export async function pickVideoCodec({ width, height, bitrate, latencyMode = 'qu
   return codec;
 }
 
+let currentKey = '';
+// Si la cámara ya está abierta con lo mismo, se usa esa: pedirla de nuevo hace que el iPhone vuelva a preguntar
+// por el permiso en cada video.
 export async function openCamera({ fps = 30, res = '720', facing = 'environment' } = {}) {
+  const key = `${fps}|${res}|${facing}`;
+  const live = currentStream && currentStream.getVideoTracks()[0];
+  if (live && live.readyState === 'live' && !live.muted && key === currentKey) return { stream: currentStream, track: live, settings: live.getSettings(), reused: true };
   closeCamera();
   const long = res === '1080' ? 1920 : 1280;
   const short = res === '1080' ? 1080 : 720;
@@ -38,6 +44,7 @@ export async function openCamera({ fps = 30, res = '720', facing = 'environment'
     } catch (e) { lastErr = e; }
   }
   if (!currentStream) throw lastErr || new Error('No se pudo abrir la cámara');
+  currentKey = key;
   const track = currentStream.getVideoTracks()[0];
   // Intento de afinar el frame rate si el primer intento no lo aplicó.
   try {

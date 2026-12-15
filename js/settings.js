@@ -5,12 +5,12 @@ export const SPEEDS = [0.25, 0.4, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 
 export const PRESETS = [
   { id: 'normal',   name: 'Normal',                 segments: [{ speed: 1, dir: 'fwd', from: 0, to: 100 }], reverse: false },
-  { id: 'rapidolento', name: 'Rápido → lento',      segments: [{ speed: 1.75, dir: 'fwd', from: 0, to: 100 }, { speed: 0.5, dir: 'fwd', from: 0, to: 100 }], reverse: false },
+  { id: 'rapidolento', name: 'Todo rápido, después todo lento',      segments: [{ speed: 1.75, dir: 'fwd', from: 0, to: 100 }, { speed: 0.5, dir: 'fwd', from: 0, to: 100 }], reverse: false },
   { id: 'boomerang', name: 'Boomerang',             segments: [{ speed: 1, dir: 'fwd', from: 0, to: 100 }], reverse: true },
   { id: 'lento',    name: 'Cámara lenta',           segments: [{ speed: 0.5, dir: 'fwd', from: 0, to: 100 }], reverse: false },
   { id: 'epico',    name: 'Épico (rápido, lento, reverso)', segments: [{ speed: 2, dir: 'fwd', from: 0, to: 100 }, { speed: 0.5, dir: 'fwd', from: 0, to: 100 }, { speed: 2, dir: 'rev', from: 0, to: 100 }], reverse: false },
   { id: 'pausa', name: 'Rápido, pausa y lento', segments: [{ speed: 2, dir: 'fwd', from: 0, to: 60, hold: 1 }, { speed: 0.5, dir: 'fwd', from: 60, to: 100 }], reverse: false },
-  { id: 'lentomedio', name: 'Normal → lento al final', segments: [{ speed: 1.5, dir: 'fwd', from: 0, to: 100 }, { speed: 0.4, dir: 'fwd', from: 50, to: 100 }], reverse: true },
+  { id: 'rlr', name: 'Rápido, lento y rápido (una pasada)', segments: [{ speed: 2, dir: 'fwd', from: 0, to: 30 }, { speed: 0.5, dir: 'fwd', from: 30, to: 70 }, { speed: 2, dir: 'fwd', from: 70, to: 100 }], reverse: false },
 ];
 
 // Filtros de color (solo sobre la imagen de la cámara; el texto y los efectos quedan con sus colores).
@@ -41,11 +41,13 @@ export const DEFAULTS = {
   effects: { type: 'sparkles', intensity: 2, color: '#ff6fb5' },
   look: 'none', // filtro de color de la imagen
   overlay: {
-    mode: 'text', text: 'Mi evento', emoji: '👑', font: 'Great Vibes', size: 110, color: '#d9a3ff',
+    mode: 'text', text: 'Mi evento', emoji: '', font: 'Great Vibes', size: 110, color: '#d9a3ff',
     x: 0.5, y: 0.8, shadow: true, stroke: false, imageId: null,
   },
-  music: { mode: 'random', fadeOut: true, fadeIn: true, beatSync: true }, // beatSync: cambios de velocidad sobre los golpes de la canción
-  output: { res: '720', mbps: 5, fps: 30, saveToGallery: true, saveOriginal: false, originalMbps: 3, autoShare: false },
+  music: { mode: 'sequence', fadeOut: true, fadeIn: true, beatSync: true }, // beatSync: cambios de velocidad sobre los golpes de la canción
+  output: { res: '720', mbps: 5, fps: 30, saveToGallery: true, saveOriginal: true, originalMbps: 3, autoShare: false,
+    resultSeconds: 60, // el video del resultado se cierra solo después de este tiempo (0 = nunca)
+    idleSeconds: 120 }, // sin tocar la app este tiempo, la pantalla se oscurece y se traba (0 = nunca)
   endCard: { enabled: false, imageId: null, seconds: 2 }, // placa final con el logo o la marca (imagen)
 };
 
@@ -63,17 +65,63 @@ function merge(base, extra) {
   return extra === undefined ? base : extra;
 }
 
+// Lo propio del teléfono (calidad, cámara, giro, compartir sola) se guarda aparte: elegir otro evento o importar uno
+// reemplaza toda la configuración, y esto no tiene que cambiar con el evento.
+const DKEY = 'booth360.device.v1';
+const DEVICE = [['capture', 'fps'], ['capture', 'res'], ['capture', 'facing'], ['capture', 'motionStart'], ['capture', 'motionSensitivity'], ['output', 'res'], ['output', 'mbps'], ['output', 'autoShare'], ['output', 'resultSeconds'], ['output', 'idleSeconds']];
+function applyDevice(s) {
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(DKEY) || 'null'); } catch (e) { /* */ }
+  if (!d) { storeDevice(s); return; } // (primera vez: se copia de la configuración que ya tenía)
+  for (const [a, b] of DEVICE) if (d[a] && d[a][b] !== undefined) s[a][b] = d[a][b];
+}
+function storeDevice(s) {
+  const d = {};
+  for (const [a, b] of DEVICE) (d[a] ||= {})[b] = s[a][b];
+  try { localStorage.setItem(DKEY, JSON.stringify(d)); } catch (e) { /* */ }
+}
+
+// Opciones que ya no se muestran quedan en su valor bueno (un evento viejo podía traerlas apagadas sin forma de
+// prenderlas), y los interruptores que se juntaron ("mostrar texto", "mostrar marco", "placa final") se deducen
+// de lo que hay cargado. No se pierde nada: un texto que estaba escrito pero apagado queda en overlay.textoGuardado.
+export function normalize(s) {
+  s.timeline.smooth = true;
+  s.music.fadeIn = true; s.music.fadeOut = true; s.music.mode = 'sequence';
+  s.output.saveToGallery = true; s.output.saveOriginal = true; s.output.originalMbps = 3;
+  s.endCard.seconds = 2;
+  s.endCard.enabled = !!(s.endCard.enabled && s.endCard.imageId);
+  const o = s.overlay;
+  const none = o.mode === 'none';
+  const textOn = !none && (o.textOn ?? o.mode === 'text');
+  const imageOn = !none && (o.imageOn ?? o.mode === 'image');
+  if (!textOn && (o.text || '').trim()) { o.textoGuardado = o.text; o.text = ''; }
+  o.text = o.text || '';
+  o.textOn = !!o.text.trim();
+  o.imageOn = !!(imageOn && o.imageId);
+  o.stickers = none || !Array.isArray(o.stickers) ? [] : o.stickers;
+  o.mode = o.textOn ? 'text' : o.imageOn ? 'image' : o.stickers.length ? 'stickers' : 'none';
+  if (s.profileName) s.eventName = s.profileName;
+  return s;
+}
+
 export function loadSettings() {
+  let s;
   try {
     const raw = localStorage.getItem(KEY);
-    if (!raw) return structuredClone(DEFAULTS);
-    return merge(structuredClone(DEFAULTS), JSON.parse(raw));
+    s = raw ? merge(structuredClone(DEFAULTS), JSON.parse(raw)) : structuredClone(DEFAULTS);
   } catch (e) {
-    return structuredClone(DEFAULTS);
+    s = structuredClone(DEFAULTS);
   }
+  applyDevice(s);
+  return normalize(s);
 }
 
 export function saveSettings(s) {
+  try { localStorage.setItem(KEY, JSON.stringify(s)); } catch (e) { console.warn('No se pudo guardar la configuración', e); }
+  storeDevice(s);
+}
+// Reemplaza la configuración por la de otro evento (sin tocar lo propio del teléfono).
+export function replaceSettings(s) {
   localStorage.setItem(KEY, JSON.stringify(s));
 }
 

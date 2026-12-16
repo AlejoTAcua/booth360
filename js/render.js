@@ -4,7 +4,7 @@ import {
   Input, BlobSource, ALL_FORMATS, VideoSampleSink, Output, Mp4OutputFormat, BufferTarget,
   CanvasSource, Conversion, EncodedAudioPacketSource, EncodedPacketSink,
 } from '../vendor/mediabunny.min.mjs';
-import { expandTimeline, outputSize } from './settings.js';
+import { expandTimeline, outputSize, BETA } from './settings.js';
 import { Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, hasOverlay } from './overlay.js';
 import { pickVideoCodec } from './capture.js';
@@ -123,7 +123,7 @@ function passFrames(passes, clipSec, outFps) {
 
 // counts: cuadros de movimiento de cada pasada (si se ajustaron al ritmo); si no, salen de la velocidad.
 // Devuelve el plan y dónde termina cada pasada (en cuadros de salida).
-function buildPlan(timeline, clipFps, clipFrames, outFps, counts = null) {
+export function buildPlan(timeline, clipFps, clipFrames, outFps, counts = null) {
   const passes = expandTimeline(timeline);
   const clipSec = clipFrames / clipFps;
   const moves = counts || passFrames(passes, clipSec, outFps);
@@ -143,7 +143,37 @@ function buildPlan(timeline, clipFps, clipFrames, outFps, counts = null) {
     ends.push(plan.length);
   });
   if (!plan.length) plan.push(0);
+  if (BETA && timeline.ramp !== false) smoothPlan(plan, passes, ends, clipFrames, outFps);
   return { plan, ends };
+}
+// Cambios de velocidad suaves: donde una pasada sigue justo donde terminó la anterior (rápido → lento sobre la misma
+// toma), la velocidad no salta: acelera o frena durante ~0,7 s. Se promedia la velocidad alrededor del cambio (dos
+// veces, para que la curva no tenga esquinas) y se conserva dónde empieza y termina cada cadena de pasadas.
+function smoothPlan(plan, passes, ends, clipFrames, outFps) {
+  const R = Math.round(0.35 * outFps);
+  let a = 0;
+  for (let i = 0; i < passes.length; i++) {
+    const next = passes[i + 1];
+    const joined = next && !(passes[i].hold > 0) && next.dir === passes[i].dir && Math.abs((passes[i].dir === 'fwd' ? passes[i].to - next.from : passes[i].from - next.to)) < 1.5 / Math.max(1, clipFrames) && passes[i].speed !== next.speed;
+    if (joined) continue; // (la cadena sigue)
+    const b = ends[i]; // la cadena ocupa plan[a .. b)
+    const n = b - a - Math.round((passes[i].hold || 0) * outFps); // (sin los cuadros congelados del final)
+    if (n > 2 * R + 4 && a < ends[i] && (i > 0 ? ends[i - 1] > a : false)) {
+      let st = new Float64Array(n - 1);
+      for (let k = 0; k < n - 1; k++) st[k] = plan[a + k + 1] - plan[a + k];
+      for (let pass = 0; pass < 2; pass++) {
+        const out = new Float64Array(n - 1);
+        for (let k = 0; k < n - 1; k++) { let sum = 0; for (let j = k - R; j <= k + R; j++) sum += st[Math.max(0, Math.min(n - 2, j))]; out[k] = sum / (2 * R + 1); }
+        st = out;
+      }
+      let total = 0; for (const v of st) total += v;
+      const want = plan[a + n - 1] - plan[a];
+      const kf = total ? want / total : 1;
+      let pos = plan[a];
+      for (let k = 0; k < n - 1; k++) { pos += st[k] * kf; plan[a + k + 1] = Math.max(0, Math.min(clipFrames - 1, pos)); }
+    }
+    a = b;
+  }
 }
 
 // Ajusta el largo de cada pasada para que los cambios de velocidad (y el final) caigan sobre un golpe de la canción.
@@ -287,6 +317,10 @@ export async function renderVideo(opts) {
     const frac = f - Math.floor(f);
     return slow && frac > 0.02 && i0 + 1 < src.count ? [i0, i0 + 1, frac] : [i0, null, 0];
   });
+  // Golpe: en cada cambio de velocidad la imagen entra con un poco de zoom y un destello corto (queda marcado con la música).
+  const punch = BETA && settings.effects && settings.effects.punch ? ends.slice(0, -1) : [];
+  const punchN = Math.round(0.4 * outFps), flashN = Math.round(0.16 * outFps);
+  const punchAt = (k) => { let d = Infinity; for (const c of punch) if (k >= c && k - c < d) d = k - c; return d; };
   const reader = src.reader(KEEP);
   const missing = []; // cuadros fuente que no se pudieron leer
   let lastOk = false;
@@ -296,7 +330,10 @@ export async function renderVideo(opts) {
       if (signal && signal.aborted) throw new DOMException('Cancelado', 'AbortError');
       const [j0, j1, frac] = needs[k];
       const a = await reader.get(j0);
+      const pd = punch.length ? punchAt(k) : Infinity;
       if (a) {
+        const zoom = pd < punchN ? 1 + 0.09 * (1 - pd / punchN) ** 2 : 1;
+        if (zoom !== 1) { ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(zoom, zoom); ctx.translate(-W / 2, -H / 2); }
         drawCover(ctx, a, a.displayWidth || a.codedWidth, a.displayHeight || a.codedHeight, W, H);
         if (j1 != null) {
           const b = await reader.get(j1);
@@ -306,7 +343,9 @@ export async function renderVideo(opts) {
             ctx.restore();
           }
         }
+        if (zoom !== 1) ctx.restore();
         applyLook(ctx, W, H, settings.look, canvas);
+        if (pd < flashN) { ctx.save(); ctx.globalAlpha = 0.32 * (1 - pd / flashN) ** 2; ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H); ctx.restore(); }
         lastOk = true;
       } else {
         missing.push(j0);

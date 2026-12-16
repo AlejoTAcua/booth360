@@ -38,6 +38,19 @@ Para probar en una computadora: `python3 -m http.server 8787` dentro de la carpe
 
 **Control Bluetooth**: un control tipo teclado o de presentaciones (Enter, espacio, flechas o Página arriba/abajo) empieza la grabación en la pantalla de grabar; si lo apretás mientras graba, la corta antes (mínimo 1 segundo). En la pantalla del resultado vuelve a la cámara ("Grabar otro"). Los controles que solo mandan "subir volumen" (los de selfie más baratos) no sirven desde Safari.
 
+## Funciones en prueba (beta)
+
+Hay funciones nuevas que todavía se están probando. Están publicadas pero **apagadas**: la app se comporta igual que siempre hasta que se prenden en **Preparar evento → Este teléfono → "Probar las funciones nuevas en este teléfono"**. Se prenden y apagan por teléfono (los demás teléfonos no cambian), la app se vuelve a abrir sola y en el inicio aparece el cartel **BETA**. Apagarla deja todo como antes y no toca los videos.
+
+Con la beta prendida aparecen (cada una con su interruptor, marcado BETA):
+
+- **Cambios de velocidad suaves**: acelera y frena de a poco en vez de saltar (se nota en los estilos de una pasada).
+- **Golpe**: un poco de zoom y un destello en cada cambio de velocidad.
+- **Marcos listos**: cinco estilos dibujados por la app (Dorado XV, Boda, Egresados, Cumple, Neón).
+- **Contador de la noche** en el inicio: videos hechos, compartidos y subidos.
+- **Mandar por WhatsApp**: se escribe el número y abre el chat de esa persona sin agendarla, con el mensaje ya escrito.
+- **QR del video**: cada video se sube al Google Drive del negocio (puente `herramientas/puente-google-drive.gs`, versión 2) y el resultado muestra el QR. La dirección y la clave del puente se cargan en el teléfono; nunca van en la app publicada.
+
 ## Novedades (diciembre 2026)
 
 - **Pantallas nuevas, pensadas para el personal**: el inicio tiene solo el evento, **Grabar 360** y **Galería y compartir**. Todo lo demás pasó a **Preparar evento**, con seguro (hay que dejarlo apretado).

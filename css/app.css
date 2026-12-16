@@ -54,8 +54,8 @@ button { font: inherit; }
 /* ---------- campos ---------- */
 .field { display: block; margin: 14px 0; }
 .field > span { display: block; font-size: 14px; color: var(--muted); margin-bottom: 6px; }
-input[type=text], input[type=number], textarea, select { width: 100%; background: var(--field); color: var(--text); border: 2px solid var(--sec-line); border-radius: 14px; padding: 12px; font-size: 17px; font-family: inherit; min-height: 50px; }
-input[type=text]:focus, textarea:focus, select:focus { outline: 3px solid var(--sel); outline-offset: 1px; }
+input[type=text], input[type=tel], input[type=number], textarea, select { width: 100%; background: var(--field); color: var(--text); border: 2px solid var(--sec-line); border-radius: 14px; padding: 12px; font-size: 17px; font-family: inherit; min-height: 50px; }
+input[type=text]:focus, input[type=tel]:focus, textarea:focus, select:focus { outline: 3px solid var(--sel); outline-offset: 1px; }
 input[type=range] { width: 100%; height: 44px; accent-color: var(--sel); margin: 0; }
 input[type=color] { width: 64px; height: 46px; border: 2px solid var(--sec-line); border-radius: 12px; background: transparent; padding: 2px; }
 .switch { display: flex; align-items: center; gap: 12px; margin: 8px 0; font-size: 16px; min-height: 48px; cursor: pointer; }
@@ -201,3 +201,23 @@ details.card h3 { margin: 22px 0 4px; padding-top: 16px; border-top: 1px solid v
 .slide { position: relative; height: 68px; border-radius: 999px; border: 2px solid #5c5c78; display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .slide span { font-size: 17px; font-weight: 700; color: var(--muted); padding-left: 44px; pointer-events: none; }
 .slide .knob { position: absolute; left: 4px; top: 4px; width: 56px; height: 56px; border-radius: 50%; background: #c9c9d6; color: var(--ink); font-size: 34px; font-weight: 900; line-height: 52px; text-align: center; touch-action: none; }
+
+/* ---------- funciones nuevas en prueba (beta): sin la beta prendida no se ve nada de esto ---------- */
+body:not(.beta) .beta-only { display: none !important; }
+.betabadge, .betatag, label.beta-only > span::after, .field.beta-only > span::after, .beta-only > h3::after { display: inline-block; margin-left: 8px; padding: 2px 7px; border-radius: 7px; background: var(--sel); color: var(--ink); font-size: 11px; font-weight: 800; letter-spacing: .06em; vertical-align: middle; line-height: 1.4; }
+label.beta-only > span::after, .field.beta-only > span::after, .beta-only > h3::after { content: 'BETA'; }
+.betatag { margin-left: 0; }
+.brand { display: flex; align-items: center; }
+.brand h1 { display: inline-block; }
+.top .betabadge { width: auto; }
+
+/* ---------- contador del evento, QR y WhatsApp ---------- */
+.homecount { text-align: center; font-size: 15px; font-weight: 700; color: var(--info); }
+#qrBox { position: absolute; z-index: 3; top: calc(var(--safe-top) + 12px); right: 12px; width: 138px; padding: 8px 8px 6px; border-radius: 14px; background: #fff; text-align: center; box-shadow: 0 6px 24px #000a; }
+#qrBox canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+#qrBox span { display: block; margin-top: 4px; font-size: 13px; font-weight: 800; line-height: 1.15; color: var(--ink); }
+.wapanel { position: absolute; z-index: 5; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 10px; padding: 16px 16px calc(var(--safe-bottom) + 14px); background: var(--card); border-top: 2px solid var(--sec-line); border-radius: 22px 22px 0 0; }
+.wapanel .field { margin: 0; }
+.wapanel a.btn { text-decoration: none; }
+.wapanel a.btn.off { opacity: .45; pointer-events: none; }
+.wapanel p { margin: 0; }

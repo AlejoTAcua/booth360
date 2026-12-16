@@ -1,11 +1,14 @@
 import { db } from './db.js';
-import { loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
+import { BETA, setBeta, loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
 import { support, openCamera, closeCamera, cameraSettings, recordClip } from './capture.js';
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
 import { decodeAudio, waveformPeaks, audioContext } from './audio.js';
 import { findHighlights } from './highlights.js';
+import { FRAMES, drawFrame } from './frames.js';
+import { drawQr } from './qr.js';
+import { driveReady, shareLink, shareName, drivePing, driveUpload } from './drive.js';
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -77,7 +80,22 @@ function renderSummary() {
   hw.classList.toggle('hidden', !warns.length);
   lowSpace().then((l) => { if (l !== !!state.low) { state.low = l; renderSummary(); } });
   if (!recording && !state.abort && !state.origJob) db.all('videos').then((v) => { const n = v.filter((x) => x.kind === 'raw').length; if (n !== (state.rawCount || 0)) { state.rawCount = n; renderSummary(); } }).catch(() => {});
+  updateCount();
   if ($('screen-home').classList.contains('active')) drawHomePreview();
+}
+// Contador del evento (inicio): cuántos videos se hicieron esta noche, cuántos se compartieron y cuántos se subieron.
+async function updateCount() {
+  if (!BETA) return;
+  let vids = [];
+  try { vids = (await db.all('videos')).filter((v) => v.kind === 'edited' && v.created > Date.now() - 18 * 3600e3); } catch (e) { return; }
+  const el = $('homeCount');
+  el.classList.toggle('hidden', !vids.length);
+  if (!vids.length) return;
+  const sh = vids.filter((v) => sharedIds.has(v.id)).length;
+  const parts = ['Esta noche: ' + (vids.length === 1 ? '1 video' : vids.length + ' videos'), sh + (sh === 1 ? ' compartido' : ' compartidos')];
+  const cloud = vids.filter((v) => v.cloud);
+  if (cloud.length) { const up = cloud.filter((v) => v.cloud.done).length; parts.push('☁ ' + up + (up === 1 ? ' subido' : ' subidos') + (up < cloud.length ? ', ' + (cloud.length - up) + ' en espera' + (state.cloudErr ? ' (' + state.cloudErr + ')' : '') : '')); }
+  el.textContent = parts.join(' · ');
 }
 
 function checkSupport() {
@@ -336,7 +354,9 @@ async function processClip(clip, from, opts = {}) {
     if (from === 'record' || from === 'edit') {
       try {
         savedId = db.uid();
-        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration });
+        // (con el puente de Drive puesto, el video se sube solo y el resultado muestra su QR)
+        var cloud = BETA && driveReady(s.output) ? { name: shareName(videoName('360')), event: s.profileName || s.eventName || 'Evento', done: false } : null;
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration });
       } catch (e) {
         console.warn(e);
         savedId = null;
@@ -344,6 +364,7 @@ async function processClip(clip, from, opts = {}) {
       }
     }
     showResult(res, music);
+    if (savedId) { state.viewing.id = savedId; state.viewing.kind = 'edited'; if (cloud) { state.viewing.cloud = cloud; showQr(); pumpUploads(); } }
     if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
     if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
@@ -392,6 +413,8 @@ function showResult(res, music) {
   $('btnResultDelete').classList.toggle('hidden', from !== 'gallery');
   $('btnAgain').classList.toggle('hidden', from !== 'record');
   $('btnEditThis').classList.add('hidden');
+  $('qrBox').classList.add('hidden'); $('waPanel').classList.add('hidden');
+  $('btnWa').classList.toggle('hidden', !BETA || !state.settings.output.waOn || from === 'preview');
   const v = $('resultVideo');
   if (v.src) URL.revokeObjectURL(v.src);
   v.src = URL.createObjectURL(res.blob);
@@ -997,6 +1020,8 @@ function bindSettings() {
   // (la parte nueva sigue desde donde terminó la anterior: así se arma "rápido, lento, rápido" de una pasada)
   $('btnAddSegment').onclick = () => { const segs = s.timeline.segments, last = segs[segs.length - 1]; const from = last && +last.to < 100 ? +last.to : 0; segs.push({ speed: 1, dir: 'fwd', from, to: 100 }); markCustom(); save(); renderSegments(); };
 
+  $('tlRamp').checked = s.timeline.ramp !== false; $('tlRamp').onchange = (e) => { s.timeline.ramp = e.target.checked; save(); };
+  $('fxPunch').checked = !!s.effects.punch; $('fxPunch').onchange = (e) => { s.effects.punch = e.target.checked; save(); };
   // efectos y color
   const fxBoxes = () => { const t = s.effects.type; $('fxIntensityBox').classList.toggle('hidden', t === 'none'); $('fxColorBox').classList.toggle('hidden', t !== 'hearts' && t !== 'mix'); };
   chips($('effectChips'), EFFECTS.map((e) => [e.id, e.name]), () => s.effects.type, (v) => { s.effects.type = v; save(); fxBoxes(); drawOverlayPreview(); });
@@ -1022,7 +1047,7 @@ function bindSettings() {
   picker.classList.remove('hidden'); other.appendChild(picker); colorBox.appendChild(other);
   picker.value = o.color; picker.oninput = (e) => { o.color = e.target.value; markColors(); changed(); };
   markColors();
-  chips($('ovHlChips'), [['none', 'Nada'], ['shadow', 'Sombra'], ['stroke', 'Borde'], ['both', 'Los dos']],
+  const hlDraw = chips($('ovHlChips'), [['none', 'Nada'], ['shadow', 'Sombra'], ['stroke', 'Borde'], ['both', 'Los dos']],
     () => (o.shadow && o.stroke ? 'both' : o.shadow ? 'shadow' : o.stroke ? 'stroke' : 'none'),
     (v) => { o.shadow = v === 'shadow' || v === 'both'; o.stroke = v === 'stroke' || v === 'both'; changed(); });
   // adornos
@@ -1037,6 +1062,26 @@ function bindSettings() {
   };
   $('ovSelSize').oninput = (e) => { const st = stickerById(ovSel); if (st) { st.size = +e.target.value / 100; save(); drawOverlayPreview(); } };
   $('ovSelDel').onclick = () => removeSticker(ovSel);
+  // marcos listos (dibujados por la app): quedan como un marco subido y acomodan la letra, el color y el lugar del texto
+  const frBox = $('frameChips');
+  for (const f of FRAMES) {
+    const b = document.createElement('button'); b.className = 'chip'; b.textContent = f.name;
+    b.onclick = async () => {
+      try {
+        const prev = o.imageOn && o.imageId ? await db.get('assets', o.imageId) : null;
+        if (prev && !/^Marco listo /.test(prev.name || '') && !confirm('Este evento ya tiene un marco puesto (' + prev.name + ').\n\n¿Cambiarlo por el marco listo “' + f.name + '”? También cambia la letra, el color y el lugar del texto.')) return;
+        const blob = await drawFrame(f.id);
+        if (o.imageId && !assetInProfiles(o.imageId)) { try { await db.del('assets', o.imageId); } catch (err) { /* */ } }
+        const id = db.uid(); await db.put('assets', { id, kind: 'image', name: 'Marco listo ' + f.name, blob, created: Date.now() });
+        o.imageId = id; o.imageOn = true;
+        Object.assign(o, { font: f.text.font, color: f.text.color, x: 0.5, y: f.text.y, size: f.text.size, shadow: f.text.shadow, stroke: f.text.stroke });
+        $('ovSize').value = o.size; picker.value = o.color; renderFonts(); markColors(); hlDraw();
+        updateImageInfo(); changed();
+        toast(o.textOn ? 'Marco puesto' : 'Marco puesto: escribí el nombre y la fecha en “Texto”', 4000);
+      } catch (err) { console.error(err); toast('No se pudo armar ese marco'); }
+    };
+    frBox.appendChild(b);
+  }
   // marco de pantalla completa
   const updateImageInfo = async () => { const a = o.imageOn && o.imageId ? await db.get('assets', o.imageId) : null; $('ovImageInfo').textContent = a ? 'Marco puesto: ' + a.name : 'Sin marco'; $('btnImageDel').classList.toggle('hidden', !a); };
   $('ovImageFile').onchange = async (e) => {
@@ -1086,6 +1131,22 @@ function bindSettings() {
   $('capFps60').checked = +s.capture.fps >= 60; $('capFps60').onchange = (e) => { s.capture.fps = e.target.checked ? 60 : 30; save(); };
   chips($('resultSecChips'), [[30, '30 s'], [60, '1 minuto'], [120, '2 minutos'], [0, 'Nunca']], () => +s.output.resultSeconds || 0, (v) => { s.output.resultSeconds = v; save(); });
   chips($('idleSecChips'), [[60, '1 minuto'], [120, '2 minutos'], [300, '5 minutos'], [0, 'Nunca']], () => +s.output.idleSeconds || 0, (v) => { s.output.idleSeconds = v; save(); touch(); });
+  // funciones nuevas en prueba: se prenden o apagan todas juntas, y la app se vuelve a abrir
+  $('betaOn').checked = BETA; $('betaOn').onchange = (e) => { setBeta(e.target.checked); try { sessionStorage.setItem('booth360.betaMsg', e.target.checked ? 'on' : 'off'); } catch (err) { /* */ } location.reload(); };
+  // WhatsApp y QR (Drive)
+  $('waOn').checked = !!s.output.waOn; $('waOn').onchange = (e) => { s.output.waOn = e.target.checked; save(); };
+  $('waPrefix').value = s.output.waPrefix || ''; $('waPrefix').oninput = (e) => { s.output.waPrefix = e.target.value.replace(/\D/g, ''); save(); };
+  $('waMessage').value = s.output.waMessage || ''; $('waMessage').oninput = (e) => { s.output.waMessage = e.target.value; save(); };
+  const driveInfo = (t, bad) => { $('driveState').textContent = t; $('driveState').classList.toggle('warnText', !!bad); };
+  $('driveUrl').value = s.output.driveUrl || ''; $('driveUrl').oninput = (e) => { s.output.driveUrl = e.target.value.trim(); save(); };
+  $('driveKey').value = s.output.driveKey || ''; $('driveKey').oninput = (e) => { s.output.driveKey = e.target.value.trim(); save(); };
+  driveInfo(driveReady(s.output) ? 'Puente puesto: los videos nuevos se suben y muestran su QR.' : 'Sin puente: no se sube nada ni se muestra el QR.');
+  $('btnDriveTest').onclick = async () => {
+    if (!driveReady(s.output)) return driveInfo('Falta la dirección (https://…/exec) o la clave.', true);
+    driveInfo('Probando…');
+    try { const r = await drivePing(s.output, s.profileName || s.eventName); driveInfo(r.version >= 2 ? '✓ Conectado. Los videos se van a subir a tu Drive.' : '✓ Conectado, pero el puente es la versión ' + (r.version || 1) + ' (solo fotos): actualizalo a la versión 2 para los videos.', !(r.version >= 2)); pumpUploads(); }
+    catch (e) { driveInfo('✗ ' + e.message, true); }
+  };
   $('outAutoShare').checked = s.output.autoShare; $('outAutoShare').onchange = (e) => { s.output.autoShare = e.target.checked; save(); };
 
   // liberar espacio: solo lo que ya se compartió o lo que quedó sin editar (nunca los editados sin compartir)
@@ -1313,7 +1374,7 @@ async function renderGallery() {
       if (selecting) { if (batches.length) return; selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
-      state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v;
+      state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v; state.viewing.cloud = v.cloud || null; showQr();
       $('btnEditThis').classList.toggle('hidden', v.kind === 'edited');
       $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}`;
     };
@@ -1322,6 +1383,60 @@ async function renderGallery() {
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+// ---------- QR del video (Google Drive) ----------
+// El QR lleva a la página del puente, que muestra el video cuando terminó de subirse (y avisa si todavía falta).
+function showQr() {
+  const v = state.viewing, out = state.settings.output, box = $('qrBox');
+  if (!BETA || !v || !v.cloud || !driveReady(out)) { box.classList.add('hidden'); return; }
+  const link = shareLink(out, v.cloud.name);
+  try { drawQr($('qrCanvas'), link, { size: 480 }); box.dataset.link = link; box.classList.remove('hidden'); } catch (e) { console.warn(e); box.classList.add('hidden'); }
+}
+// Sube de a uno los videos que faltan (los editados), sin molestar mientras se graba o se edita. Sin internet espera y reintenta.
+let pumping = false, pumpTimer = null;
+async function pumpUploads() {
+  const out = state.settings.output;
+  if (!BETA || pumping || !driveReady(out)) return;
+  pumping = true; clearTimeout(pumpTimer);
+  let again = 0;
+  try {
+    for (;;) {
+      const v = (await db.all('videos')).filter((x) => x.kind === 'edited' && x.cloud && !x.cloud.done).sort((a, b) => a.created - b.created)[0];
+      if (!v) break;
+      if (recording || state.abort) { again = 5000; break; }
+      try {
+        await driveUpload(out, { event: v.cloud.event, name: v.cloud.name, blob: v.blob });
+        v.cloud.done = true; await db.put('videos', v); state.cloudErr = '';
+        updateCount();
+      } catch (e) { state.cloudErr = e.offline ? 'sin internet' : e.message; again = e.offline ? 20000 : 60000; break; }
+    }
+  } catch (e) { console.warn(e); again = 60000; }
+  pumping = false;
+  if (again) pumpTimer = setTimeout(pumpUploads, again);
+  updateCount();
+}
+
+// ---------- mandar por WhatsApp a un número sin agendarlo ----------
+// Arma el link wa.me con el número y el mensaje preparado. El video no se puede adjuntar desde un link: primero se
+// copia (hoja de compartir → Copiar) y después se abre el chat para pegarlo.
+function waLink(raw) {
+  const out = state.settings.output;
+  let d = String(raw || '').replace(/\D/g, '').replace(/^0+/, '');
+  if (d.length < 8) return '';
+  const pre = String(out.waPrefix || '').replace(/\D/g, '');
+  if (pre && !(d.startsWith(pre) && d.length > 11)) d = pre + d;
+  return 'https://wa.me/' + d + (out.waMessage ? '?text=' + encodeURIComponent(out.waMessage) : '');
+}
+function bindWhatsApp() {
+  const num = $('waNumber'), open = $('waOpen');
+  const upd = () => { const l = waLink(num.value); open.classList.toggle('off', !l); if (l) open.href = l; else open.removeAttribute('href'); open.textContent = l ? '2 · Abrir el chat de ' + num.value.trim() : '2 · Abrir el chat'; };
+  num.oninput = upd;
+  $('btnWa').onclick = () => { num.value = ''; upd(); $('waPanel').classList.remove('hidden'); setTimeout(() => num.focus(), 50); };
+  $('btnWaClose').onclick = () => $('waPanel').classList.add('hidden');
+  $('btnWaCopy').onclick = () => { const v = state.viewing; if (v) shareBlob(v.blob, v.name + '.mp4', { button: 'btnWaCopy' }).then((ok) => markShared(ok)); };
+  open.addEventListener('click', () => markShared(true));
+}
+function markShared(ok) { const v = state.viewing; if (BETA && ok && v && v.id && v.kind === 'edited') { sharedIds.add(v.id); saveShared(); } }
 
 // ---------- cuidar la batería: cerrar el resultado solo y pantalla en descanso ----------
 // Sin tocar nada: (1) el video del resultado deja de reproducirse y se vuelve al inicio (o a la cámara si se graba
@@ -1383,6 +1498,8 @@ function bindIdle() {
 
 // ---------- arranque ----------
 async function init() {
+  document.body.classList.toggle('beta', BETA);
+  try { const m = sessionStorage.getItem('booth360.betaMsg'); if (m) { sessionStorage.removeItem('booth360.betaMsg'); setTimeout(() => toast(m === 'on' ? 'Beta prendida: ya están las funciones nuevas' : 'Beta apagada: la app quedó como antes', 4000), 600); } } catch (e) { /* */ }
   if ('serviceWorker' in navigator && window.isSecureContext) { navigator.serviceWorker.register('./sw.js').catch(() => {}); }
   db.persist();
   await loadTracks();
@@ -1460,7 +1577,10 @@ async function init() {
       goRecord();
     }
   });
-  $('btnShare').onclick = () => state.viewing && shareBlob(state.viewing.blob, state.viewing.name + '.mp4');
+  $('btnShare').onclick = () => state.viewing && shareBlob(state.viewing.blob, state.viewing.name + '.mp4').then((ok) => markShared(ok));
+  bindWhatsApp();
+  window.addEventListener('online', pumpUploads);
+  pumpUploads();
   $('btnResultDelete').onclick = async () => {
     const v = state.viewing;
     if (!v || !v.id || !confirm('¿Borrar este video? No se puede deshacer.')) return;

@@ -20,7 +20,7 @@
 <!-- ============ INICIO (lo que usa el personal: elegir el evento, grabar, galería) ============ -->
 <section id="screen-home" class="screen active">
   <header class="top">
-    <div class="brand"><h1>Booth <b>360</b></h1></div>
+    <div class="brand"><h1>Booth <b>360</b></h1><span class="betabadge beta-only">BETA</span></div>
   </header>
   <div class="content home">
     <div class="homeevent">JUALBE Cabinas</div>
@@ -34,6 +34,7 @@
     <div id="supportWarn" class="warn hidden"></div>
     <button id="btnGoRecord" class="btn primary big"><i>●</i> Grabar 360</button>
     <button id="btnGallery" class="btn tall">🎞️ Galería y compartir</button>
+    <div class="homecount hidden" id="homeCount"></div>
     <button id="btnSettings" class="btn tertiary lock"><span>🔒 Preparar evento</span></button>
     <p class="muted small center hidden" id="homeHint">Consejo: agregá esta página a la pantalla de inicio (Compartir → “Agregar a inicio”) para usarla a pantalla completa.</p>
   </div>
@@ -61,12 +62,21 @@
 <section id="screen-result" class="screen dark">
   <video id="resultVideo" controls playsinline loop></video>
   <button class="icon floating tl" id="btnResultBack" title="Cerrar">✕</button>
+  <div id="qrBox" class="hidden"><canvas id="qrCanvas"></canvas><span>Escaneá y llevate tu video</span></div>
   <div id="resultInfo"></div>
   <div class="actions">
     <button id="btnShare" class="btn primary tall">Compartir o guardar</button>
+    <button id="btnWa" class="btn tall hidden">💬 Mandar por WhatsApp</button>
     <button id="btnAgain" class="btn tall">Grabar otro</button>
     <button id="btnEditThis" class="btn tall hidden">✨ Editar este video</button>
     <button id="btnResultDelete" class="btn danger small hidden">🗑 Borrar este video</button>
+  </div>
+  <div id="waPanel" class="wapanel hidden">
+    <label class="field"><span>Número de WhatsApp de la persona (con característica, sin 0 ni 15)</span><input id="waNumber" type="tel" inputmode="numeric" autocomplete="off" placeholder="Ej: 3484 123456"></label>
+    <button id="btnWaCopy" class="btn">1 · Copiar el video</button>
+    <a id="waOpen" class="btn primary" target="_blank" rel="noopener">2 · Abrir el chat</a>
+    <p class="muted small">En el paso 1 elegí <b>Copiar</b>. Después abrí el chat, pegá el video y mandalo: el mensaje ya viene escrito.</p>
+    <button id="btnWaClose" class="btn tertiary small">Cerrar</button>
   </div>
 </section>
 
@@ -119,7 +129,8 @@
       <label class="btn file small wide">🖼️ Agregar una imagen mía (PNG sin fondo)<input type="file" id="stickerFile" accept="image/png,image/webp,image/jpeg" hidden></label>
 
       <h3>Marco de pantalla completa</h3>
-      <p class="muted small">Tu diseño de Canva en PNG sin fondo (720×1280 o 1080×1920). Va por debajo del texto y los adornos.</p>
+      <div class="field beta-only"><span>Marcos listos (sin Canva): tocá uno y poné el nombre y la fecha en el texto de arriba</span><div class="chips" id="frameChips"></div></div>
+      <p class="muted small">O subí el tuyo: un diseño de Canva en PNG sin fondo (720×1280 o 1080×1920). Va por debajo del texto y los adornos.</p>
       <div class="state" id="ovImageInfo"></div>
       <div class="row">
         <label class="btn file small">Elegir marco<input type="file" id="ovImageFile" accept="image/png,image/webp" hidden></label>
@@ -147,6 +158,7 @@
       <summary><b>Duración y velocidades</b><small id="tSpeed"></small></summary>
       <label class="field"><span>Cuánto graba (segundos)</span><input type="range" id="capSeconds" min="5" max="30" step="1"></label>
       <div class="field"><span>Estilo del video</span><div class="chips" id="presetChips"></div></div>
+      <label class="switch beta-only"><input type="checkbox" id="tlRamp"><span>Cambios de velocidad suaves (acelera y frena de a poco)</span></label>
       <div id="tlEditor" class="hidden">
         <div id="segments"></div>
         <button id="btnAddSegment" class="btn small">＋ Agregar otra parte</button>
@@ -163,6 +175,7 @@
       <div class="field"><span>Efecto animado</span><div class="chips" id="effectChips"></div></div>
       <div class="field" id="fxIntensityBox"><span>Cantidad</span><div class="chips" id="fxIntensityChips"></div></div>
       <label class="field" id="fxColorBox"><span>Color de los corazones</span><input type="color" id="fxColor"></label>
+      <label class="switch beta-only"><input type="checkbox" id="fxPunch"><span>Golpe en cada cambio de velocidad (un poco de zoom y un destello)</span></label>
       <div class="field"><span>Color de la imagen (el texto y los efectos no cambian)</span><div class="chips" id="lookChips"></div></div>
     </details>
 
@@ -184,9 +197,24 @@
       <div class="field"><span>Cámara</span><div class="chips" id="facingChips"></div></div>
       <label class="switch"><input type="checkbox" id="capFps60"><span>Cámara lenta más fluida (si el teléfono puede)</span></label>
       <label class="switch"><input type="checkbox" id="outAutoShare"><span>Abrir “Compartir” sola al terminar cada video</span></label>
+      <div class="beta-only">
+      <h3>Mandar por WhatsApp</h3>
+      <label class="switch"><input type="checkbox" id="waOn"><span>Mostrar “Mandar por WhatsApp” en el resultado</span></label>
+      <label class="field"><span>Código de país y celular que se agrega al número (Argentina: 549)</span><input type="text" id="waPrefix" inputmode="numeric"></label>
+      <label class="field"><span>Mensaje que queda escrito en el chat</span><textarea id="waMessage" rows="3" placeholder="Ej: Hola! Te paso tu video de la 360 🙌"></textarea></label>
+      <h3>QR para que el invitado se lleve su video</h3>
+      <p class="muted small">Cada video se sube a tu Google Drive y el resultado muestra un código QR. Hace falta internet en el teléfono (sin internet quedan en espera y se suben después) y el “puente” instalado en tu cuenta de Google: el mismo de Mi Fotocabina, actualizado a la versión 2 (archivo herramientas/puente-google-drive.gs).</p>
+      <label class="field"><span>Dirección del puente (termina en /exec)</span><input type="text" id="driveUrl" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <label class="field"><span>Clave del puente</span><input type="text" id="driveKey" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+      <button id="btnDriveTest" class="btn small">Probar conexión</button>
+      <div class="state" id="driveState"></div>
+      </div>
       <h3>Para cuidar la batería</h3>
       <div class="field"><span>Cerrar el video del resultado solo, si nadie toca nada</span><div class="chips" id="resultSecChips"></div></div>
       <div class="field"><span>Oscurecer y trabar la pantalla si no se usa la app (se destraba deslizando)</span><div class="chips" id="idleSecChips"></div></div>
+      <h3>Funciones nuevas en prueba (beta)</h3>
+      <label class="switch"><input type="checkbox" id="betaOn"><span>Probar las funciones nuevas en este teléfono</span></label>
+      <p class="muted small">Prende todo junto: cambios de velocidad suaves, golpe en cada cambio, marcos listos, contador de la noche, “Mandar por WhatsApp” y el QR del video. Cada una tiene su interruptor, marcado con <b class="betatag">BETA</b>. Si algo anda mal, apagá esto y la app queda como antes; los videos no se tocan.</p>
       <h3>Liberar espacio</h3>
       <p class="muted small">Cada video queda guardado dos veces (editado y sin editar). Los editados que todavía no se compartieron no se tocan.</p>
       <button id="btnCleanShared" class="btn small danger">🗑 Borrar los videos ya compartidos</button>

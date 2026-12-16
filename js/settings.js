@@ -1,6 +1,13 @@
 // Configuración persistente (localStorage).
 const KEY = 'booth360.settings.v1';
 
+// Funciones nuevas en prueba (beta): se prenden por teléfono, en Preparar evento → Este teléfono. Apagada, la app se
+// comporta como la versión anterior: lo nuevo no se ve ni se aplica, aunque el evento lo tenga configurado.
+// Va en su propia clave (no en la configuración) para que cambiar de evento o importar uno no la toque.
+const BKEY = 'booth360.beta';
+export const BETA = (() => { try { return localStorage.getItem(BKEY) === '1'; } catch (e) { return false; } })();
+export function setBeta(on) { try { on ? localStorage.setItem(BKEY, '1') : localStorage.removeItem(BKEY); } catch (e) { /* */ } }
+
 export const SPEEDS = [0.25, 0.4, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 
 export const PRESETS = [
@@ -37,8 +44,8 @@ export const FONTS = [
 export const DEFAULTS = {
   eventName: 'Mi evento 360',
   capture: { seconds: 15, fps: 30, res: '720', countdown: 5, readyText: '¡Preparate!', facing: 'environment', motionStart: false, motionSensitivity: 'media' },
-  timeline: { preset: 'rapidolento', segments: PRESETS[1].segments.map(s => ({ ...s })), reverse: false, smooth: true },
-  effects: { type: 'sparkles', intensity: 2, color: '#ff6fb5' },
+  timeline: { preset: 'rapidolento', segments: PRESETS[1].segments.map(s => ({ ...s })), reverse: false, smooth: true, ramp: true }, // ramp: los cambios de velocidad aceleran y frenan de a poco
+  effects: { type: 'sparkles', intensity: 2, color: '#ff6fb5', punch: true }, // punch: zoom y destello en cada cambio de velocidad
   look: 'none', // filtro de color de la imagen
   overlay: {
     mode: 'text', text: 'Mi evento', emoji: '', font: 'Great Vibes', size: 110, color: '#d9a3ff',
@@ -47,7 +54,9 @@ export const DEFAULTS = {
   music: { mode: 'sequence', fadeOut: true, fadeIn: true, beatSync: true }, // beatSync: cambios de velocidad sobre los golpes de la canción
   output: { res: '720', mbps: 5, fps: 30, saveToGallery: true, saveOriginal: true, originalMbps: 3, autoShare: false,
     resultSeconds: 60, // el video del resultado se cierra solo después de este tiempo (0 = nunca)
-    idleSeconds: 120 }, // sin tocar la app este tiempo, la pantalla se oscurece y se traba (0 = nunca)
+    idleSeconds: 120,
+    waOn: true, waPrefix: '549', waMessage: '', // ayuda para mandar por WhatsApp a un número sin agendar
+    driveUrl: '', driveKey: '' }, // puente con Google Drive: sube cada video y muestra un QR para el invitado // sin tocar la app este tiempo, la pantalla se oscurece y se traba (0 = nunca)
   endCard: { enabled: false, imageId: null, seconds: 2 }, // placa final con el logo o la marca (imagen)
 };
 
@@ -68,7 +77,7 @@ function merge(base, extra) {
 // Lo propio del teléfono (calidad, cámara, giro, compartir sola) se guarda aparte: elegir otro evento o importar uno
 // reemplaza toda la configuración, y esto no tiene que cambiar con el evento.
 const DKEY = 'booth360.device.v1';
-const DEVICE = [['capture', 'fps'], ['capture', 'res'], ['capture', 'facing'], ['capture', 'motionStart'], ['capture', 'motionSensitivity'], ['output', 'res'], ['output', 'mbps'], ['output', 'autoShare'], ['output', 'resultSeconds'], ['output', 'idleSeconds']];
+const DEVICE = [['capture', 'fps'], ['capture', 'res'], ['capture', 'facing'], ['capture', 'motionStart'], ['capture', 'motionSensitivity'], ['output', 'res'], ['output', 'mbps'], ['output', 'autoShare'], ['output', 'resultSeconds'], ['output', 'idleSeconds'], ['output', 'waOn'], ['output', 'waPrefix'], ['output', 'waMessage'], ['output', 'driveUrl'], ['output', 'driveKey']];
 function applyDevice(s) {
   let d = null;
   try { d = JSON.parse(localStorage.getItem(DKEY) || 'null'); } catch (e) { /* */ }

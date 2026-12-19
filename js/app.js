@@ -27,6 +27,7 @@ const state = {
 // ---------- utilidades UI ----------
 function show(id) {
   document.querySelectorAll('.screen').forEach(s => s.classList.toggle('active', s.id === id));
+  if (id !== 'screen-settings') stopPreview(); // (una canción que se estaba escuchando no sigue sonando en otra pantalla)
   window.scrollTo(0, 0);
 }
 let toastTimer = null;
@@ -350,6 +351,7 @@ async function processClip(clip, from, opts = {}) {
     });
     state.lastResult = res;
     busy(false);
+    if (music && !res.audio) console.warn('El video salió sin música:', res.audioError);
     let savedId = null;
     if (from === 'record' || from === 'edit') {
       try {
@@ -366,6 +368,8 @@ async function processClip(clip, from, opts = {}) {
     showResult(res, music);
     if (savedId) { state.viewing.id = savedId; state.viewing.kind = 'edited'; if (cloud) { state.viewing.cloud = cloud; showQr(); pumpUploads(); } }
     if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
+    // (si la canción elegida no entró en el video, se avisa: antes salía mudo sin decir nada)
+    if (music && !res.audio) $('resultInfo').textContent = '⚠ Este video salió sin música' + (res.audioError ? ': ' + res.audioError : '') + '. Probá con otra canción (MP3 o M4A).';
     if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
@@ -421,7 +425,7 @@ function showResult(res, music) {
   v.play().catch(() => {});
   const info = $('resultInfo');
   // (los datos técnicos quedan para las pruebas y para mirar con el dedo apretado; al personal no le sirven)
-  info.dataset.tech = fmtSec(res.duration) + ' · ' + res.width + '×' + res.height + ' · ' + fmtBytes(res.blob.size) + (music ? ' · 🎵 ' + music.name : ' · sin música') + (res.beats ? ' · al ritmo (' + Math.round(res.beats.bpm) + ' BPM)' : '');
+  info.dataset.tech = fmtSec(res.duration) + ' · ' + res.width + '×' + res.height + ' · ' + fmtBytes(res.blob.size) + (music && res.audio !== false ? ' · 🎵 ' + music.name : ' · sin música' + (music ? ' (falló ' + music.name + ')' : '')) + (res.beats ? ' · al ritmo (' + Math.round(res.beats.bpm) + ' BPM)' : '');
   info.title = info.dataset.tech;
   info.textContent = from === 'record' ? '✓ Ya quedó guardado en la Galería' : from === 'preview' ? 'Prueba de ' + fmtSec(res.duration) + ' · este video no se guarda' : '';
   show('screen-result');
@@ -548,7 +552,7 @@ function renderMusicList() {
     const chipsDraw = () => {
       const pts = trackPoints(t);
       chipBox.innerHTML = '';
-      pts.forEach((pt, i) => { const b = document.createElement('button'); b.className = 'chip' + (i === cur() ? ' on' : ''); b.textContent = 'Punto ' + (i + 1) + ' · ' + fmtClock(pt.t); b.onclick = () => { t.sel = i; t.start = pt.t; startIn.value = pt.t; draw(); persist(); }; chipBox.appendChild(b); });
+      pts.forEach((pt, i) => { const b = document.createElement('button'); b.className = 'chip' + (i === cur() ? ' on' : ''); b.textContent = 'Punto ' + (i + 1) + ' · ' + fmtClock(pt.t); b.onclick = () => { t.sel = i; t.start = pt.t; startIn.value = pt.t; draw(); persist(); previewTrack(t, el.querySelector('.play'), true); }; chipBox.appendChild(b); });
       el.querySelector('.rm').classList.toggle('hidden', pts.length < 2);
       el.querySelector('.add').classList.toggle('hidden', pts.length >= 6 || (t.duration || 0) < windowLength() + 10);
       el.querySelector('.find').classList.toggle('hidden', (t.duration || 0) < windowLength() + 10);
@@ -599,7 +603,7 @@ function renderMusicList() {
     };
     el.querySelector('.en').addEventListener('change', async (ev) => { t.enabled = ev.target.checked; await db.put('assets', t); save(); });
     el.querySelector('.del').addEventListener('click', async () => { if (!confirm('¿Borrar “' + t.name + '”?')) return; await db.del('assets', t.id); await loadTracks(); renderMusicList(); save(); });
-    el.querySelector('.play').addEventListener('click', (ev) => previewTrack(t, ev.target));
+    el.querySelector('.play').addEventListener('click', (ev) => previewTrack(t, ev.currentTarget));
   }
 }
 // Solo se guarda la forma de onda (antes quedaba cada canción entera decodificada en memoria: ~80 MB por canción,
@@ -612,16 +616,61 @@ async function getPeaks(t) {
   }
   return state.decodedCache.get(t.id);
 }
-async function previewTrack(t, btn) {
-  const ac = audioContext(); if (ac.state === 'suspended') await ac.resume();
-  if (state.previewPlayer) { try { state.previewPlayer.src.stop(); } catch (e) { /* */ } state.previewPlayer.btn.textContent = '▶'; const same = state.previewPlayer.id === t.id; state.previewPlayer = null; if (same) return; }
-  const decoded = await decodeAudio(t.blob); // (se decodifica para escuchar y se libera al terminar)
-  const src = ac.createBufferSource(); src.buffer = decoded; src.connect(ac.destination);
-  src.start(0, t.start || 0, windowLength());
-  btn.textContent = '■';
-  state.previewPlayer = { src, btn, id: t.id };
-  src.onended = () => { if (state.previewPlayer && state.previewPlayer.src === src) { btn.textContent = '▶'; state.previewPlayer = null; } };
+// Escuchar una canción desde el punto elegido. Se reproduce con un <audio> y no con Web Audio: arranca al instante,
+// no hay que decodificar la canción entera y suena aunque el iPhone esté con el interruptor de silencio puesto
+// (Web Audio se calla con ese interruptor: por eso antes "no se escuchaban" las canciones). Si el <audio> no puede
+// con el archivo, se usa la forma anterior.
+function stopPreview() {
+  const p = state.previewPlayer; if (!p) return;
+  state.previewPlayer = null;
+  clearTimeout(p.timer);
+  try { if (p.audio) { p.audio.pause(); p.audio.removeAttribute('src'); p.audio.load(); } } catch (e) { /* */ }
+  try { if (p.src) p.src.stop(); } catch (e) { /* */ }
+  if (p.url) URL.revokeObjectURL(p.url);
+  p.btn.textContent = '▶';
 }
+// (los archivos elegidos desde "Archivos" del iPhone a veces llegan sin tipo, y el <audio> lo necesita)
+function audioBlob(blob) {
+  if (/^audio\//.test(blob.type || '')) return blob;
+  const ext = (/\.([a-z0-9]+)$/i.exec(blob.name || '') || [])[1] || '';
+  const type = { m4a: 'audio/mp4', mp4: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg', flac: 'audio/flac' }[ext.toLowerCase()] || 'audio/mpeg';
+  return new Blob([blob], { type });
+}
+function previewTrack(t, btn, restart = false) {
+  const same = !restart && state.previewPlayer && state.previewPlayer.id === t.id;
+  stopPreview();
+  if (same) return;
+  const from = t.start || 0, secs = windowLength();
+  const audio = new Audio();
+  const p = { audio, btn, id: t.id, url: null, timer: null, src: null };
+  state.previewPlayer = p;
+  btn.textContent = '■';
+  const mine = () => state.previewPlayer === p;
+  const finish = () => { if (mine()) stopPreview(); };
+  // (forma anterior, por si el <audio> no puede con el archivo)
+  const fallback = async (why) => {
+    if (!mine() || p.src) return;
+    console.warn('Escuchar con <audio> no anduvo, se usa Web Audio:', why);
+    try {
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { /* */ }
+      const ac = audioContext(); if (ac.state === 'suspended') await ac.resume();
+      const decoded = await decodeAudio(t.blob);
+      if (!mine()) return;
+      const src = ac.createBufferSource(); src.buffer = decoded; src.connect(ac.destination);
+      src.onended = finish; p.src = src; src.start(0, from, secs);
+    } catch (e) { console.warn(e); if (mine()) { stopPreview(); toast('No se pudo reproducir “' + t.name + '”'); } }
+  };
+  audio.preload = 'auto';
+  audio.addEventListener('loadedmetadata', () => { try { if (from > 0.05) audio.currentTime = from; } catch (e) { /* */ } }, { once: true });
+  audio.addEventListener('playing', () => { clearTimeout(p.timer); p.timer = setTimeout(finish, secs * 1000); }, { once: true });
+  audio.addEventListener('ended', finish);
+  audio.addEventListener('error', () => fallback('error del reproductor'));
+  // (play() va en el mismo toque: el iPhone no deja arrancar sonido si se espera algo antes)
+  p.url = URL.createObjectURL(audioBlob(t.blob)); audio.src = p.url;
+  const pr = audio.play();
+  if (pr && pr.catch) pr.catch((e) => { if (e && e.name === 'AbortError') return; fallback(e && e.name); });
+}
+window.__boothPreviewAudio = () => (state.previewPlayer && state.previewPlayer.audio) || null;
 
 // ---------- placa final ----------
 async function getEndCard() {
@@ -1465,7 +1514,7 @@ function setIdle(on) {
     $('idleName').textContent = 'Booth 360 · ' + (state.settings.profileName || '');
     $('idleKnob').style.transform = '';
     try { $('resultVideo').pause(); } catch (e) { /* */ }
-    if (state.previewPlayer) { try { state.previewPlayer.src.stop(); } catch (e) { /* */ } }
+    stopPreview();
     // la cámara es lo que más gasta: se apaga, salvo que se esté esperando el giro de la plataforma
     const enCamara = $('screen-record').classList.contains('active');
     if (!(enCamara && giroActivo())) { stopCamera(); if (enCamara) { show('screen-home'); renderSummary(); } }

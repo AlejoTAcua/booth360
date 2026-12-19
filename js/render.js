@@ -264,7 +264,7 @@ export async function renderVideo(opts) {
   output.addVideoTrack(vsrc, { frameRate: outFps });
 
   // Audio
-  let audioJob = null;
+  let audioJob = null, audioOk = false, audioError = '';
   if (music && music.blob) {
     try {
       // AAC a 48 kHz; si el iPhone no lo permite, a 44,1 kHz (antes se perdían los fundidos en ese caso).
@@ -281,17 +281,17 @@ export async function renderVideo(opts) {
           const asrc = new EncodedAudioPacketSource(pt.codec);
           output.addAudioTrack(asrc);
           audioJob = () => pt.run(asrc);
-        }
+        } else audioError = 'este teléfono no puede pasar esa canción al video';
       }
     } catch (e) {
       console.warn('Audio no disponible, se renderiza sin música:', e);
-      audioJob = null;
+      audioJob = null; audioError = 'no se pudo leer la canción' + (e && e.message ? ' (' + e.message + ')' : '');
     }
   }
 
   await output.start();
   if (audioJob) {
-    try { await audioJob(); } catch (e) { console.warn('Falló el audio:', e); }
+    try { await audioJob(); audioOk = true; } catch (e) { console.warn('Falló el audio:', e); audioError = 'falló al pasar la canción al video' + (e && e.message ? ' (' + e.message + ')' : ''); }
   }
 
   const effect = new Effect(settings.effects.type, { intensity: settings.effects.intensity, color: settings.effects.color, seed: 1234 });
@@ -386,7 +386,7 @@ export async function renderVideo(opts) {
     if (!finished) { try { await output.cancel(); } catch (e) { /* */ } }
   }
   const buf = output.target.buffer;
-  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
+  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
 }
 
 function checkConversion(conv) {

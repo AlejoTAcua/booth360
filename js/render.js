@@ -8,7 +8,7 @@ import { expandTimeline, outputSize, BETA } from './settings.js';
 import { Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, hasOverlay } from './overlay.js';
 import { pickVideoCodec } from './capture.js';
-import { buildMusicBuffer, fitStart, decodeAudio, encodeAacInto, preparePassthrough, aacSupported } from './audio.js';
+import { buildMusicBuffer, fitStart, decodeAudio, decodeMusicWindow, encodeAacInto, preparePassthrough, aacSupported } from './audio.js';
 import { detectBeats } from './beats.js';
 
 export class FrameSource {
@@ -225,15 +225,22 @@ export async function renderVideo(opts) {
   const src = await FrameSource.open(clip.blob, clip.fps);
   // Al ritmo de la música: se decodifica la canción antes, se buscan los golpes y se ajustan los cambios de velocidad.
   let decodedMusic = null;
+  let musicStart = music ? +music.start || 0 : 0; // el punto elegido, medido dentro de lo decodificado
+  let musicWindowed = false;
   let beatInfo = null;
   let counts = null;
+  const nominal = buildPlan(settings.timeline, src.fps, src.count, outFps).plan.length / outFps;
+  const endSecs = endCard && endCard.image ? Math.max(0.5, +endCard.seconds || 2) : 0;
+  // De una canción completa se decodifica solo el tramo que usa el video (una sola vez: sirve para el ritmo y para el audio).
+  const loadMusic = async () => {
+    if (!decodedMusic) { const w = await decodeMusicWindow(music.blob, music.start || 0, nominal + endSecs + 4); decodedMusic = w.decoded; musicStart = w.start; musicWindowed = w.windowed; }
+    return decodedMusic;
+  };
   if (music && music.blob && settings.music && settings.music.beatSync !== false) {
     try {
-      decodedMusic = await decodeAudio(music.blob);
-      const nominal = buildPlan(settings.timeline, src.fps, src.count, outFps).plan.length / outFps;
+      await loadMusic();
       // (el mismo punto de inicio que va a usar el audio si la canción no alcanza desde el elegido)
-      const endSecs = endCard && endCard.image ? Math.max(0.5, +endCard.seconds || 2) : 0;
-      const found = detectBeats(decodedMusic, fitStart(music.start, decodedMusic.duration, nominal + endSecs), nominal + 3);
+      const found = detectBeats(decodedMusic, fitStart(musicStart, decodedMusic.duration, nominal + endSecs), nominal + 3);
       if (found && found.beats.length >= 2) {
         const r = snapToBeats(settings.timeline, src.fps, src.count, outFps, found.beats);
         if (r.snapped) { counts = r.counts; beatInfo = { bpm: found.bpm, snapped: r.snapped, beats: found.beats }; }
@@ -270,8 +277,8 @@ export async function renderVideo(opts) {
       // AAC a 48 kHz; si el iPhone no lo permite, a 44,1 kHz (antes se perdían los fundidos en ese caso).
       const rate = (await aacSupported(48000, 2)) ? 48000 : (await aacSupported(44100, 2)) ? 44100 : 0;
       if (rate) {
-        const decoded = decodedMusic || await decodeAudio(music.blob);
-        const buf = await buildMusicBuffer(decoded, { start: music.start || 0, duration, fadeIn: settings.music.fadeIn, fadeOut: settings.music.fadeOut, sampleRate: rate });
+        const decoded = await loadMusic();
+        const buf = await buildMusicBuffer(decoded, { start: musicStart, duration, fadeIn: settings.music.fadeIn, fadeOut: settings.music.fadeOut, sampleRate: rate });
         const asrc = new EncodedAudioPacketSource('aac');
         output.addAudioTrack(asrc);
         audioJob = () => encodeAacInto(asrc, buf);
@@ -386,7 +393,7 @@ export async function renderVideo(opts) {
     if (!finished) { try { await output.cancel(); } catch (e) { /* */ } }
   }
   const buf = output.target.buffer;
-  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
+  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
 }
 
 function checkConversion(conv) {

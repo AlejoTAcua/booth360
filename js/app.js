@@ -511,6 +511,7 @@ async function pickMusic() {
 }
 
 async function addMusicFiles(files) {
+  for (const f of files) if (await isMusicPack(f)) return importMusicPack(f);
   const ev = files.find((f) => /\.evento360$/i.test(f.name));
   if (ev) return importEventFile(ev); // (si eligen acá el archivo del evento, se importa igual)
   for (const f of files) {
@@ -518,7 +519,7 @@ async function addMusicFiles(files) {
     let duration = 0;
     let d0 = null;
     try { d0 = await decodeAudio(f); duration = d0.duration; } catch (e) { busy(false); toast(`No se pudo leer ${f.name}`); continue; }
-    const t = { id: db.uid(), kind: 'music', name: f.name.replace(/\.[^.]+$/, ''), blob: f, start: 0, enabled: true, duration, created: Date.now() };
+    const t = { id: db.uid(), kind: 'music', name: f.name.replace(/\.[^.]+$/, ''), blob: f, start: 0, enabled: true, duration, peaks: peaksOf(d0), created: Date.now() };
     await db.put('assets', t);
     busy(`Buscando los mejores puntos de ${f.name}…`);
     await ensurePoints(t, d0);
@@ -527,6 +528,68 @@ async function addMusicFiles(files) {
   await loadTracks();
   renderMusicList();
   save();
+}
+
+// ---------- todas las canciones de una vez (archivo .musica360 armado en la PC) ----------
+// herramientas/armar-musica.js junta las canciones completas en UN archivo, con sus puntos fuertes y su forma de onda
+// ya calculados. Acá se guardan en el teléfono: no toca el evento ni su configuración, no borra nada, saltea las
+// canciones que ya están completas y apaga (sin borrar) los cortes viejos de esas mismas canciones.
+// Formato: "B360MUS1" + largo del índice (uint32 LE) + índice JSON + las canciones una atrás de la otra. Se lee de a
+// una canción (file.slice), sin cargar el archivo entero en memoria.
+const PACK_MAGIC = 'B360MUS1';
+async function isMusicPack(file) {
+  try {
+    if (/\.musica360$/i.test(file.name)) return true;
+    if (/\.(mp3|m4a|aac|wav|ogg|flac|evento360)$/i.test(file.name) || file.size < 12) return false;
+    return String.fromCharCode(...new Uint8Array(await file.slice(0, 8).arrayBuffer())) === PACK_MAGIC;
+  } catch (e) { return false; }
+}
+// El mismo tema aunque el nombre cambie un poco: sin "(Official Video)", sin "(2)" o "(35 s)" al final, sin signos.
+const songKey = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/[([][^)\]]*(official|oficial|video|letra|lyrics|audio)[^)\]]*[)\]]/g, '')
+  .replace(/\(\s*\d+(\s*s)?\s*\)\s*$/, '').replace(/[^a-z0-9]+/g, '');
+async function importMusicPack(file) {
+  try {
+    busy('Leyendo el archivo de canciones…');
+    const bad = 'Ese archivo no es de canciones de Booth 360';
+    if (file.size < 12) throw new Error(bad);
+    const head = new DataView(await file.slice(0, 12).arrayBuffer());
+    let magic = ''; for (let i = 0; i < 8; i++) magic += String.fromCharCode(head.getUint8(i));
+    if (magic !== PACK_MAGIC) throw new Error(bad);
+    const n = head.getUint32(8, true);
+    if (12 + n > file.size) throw new Error('El archivo está incompleto: se cortó al copiarlo o al mandarlo');
+    let idx = null;
+    try { idx = JSON.parse(await file.slice(12, 12 + n).text()); } catch (e) { /* */ }
+    if (!idx || idx.format !== 'booth360-musica' || !Array.isArray(idx.tracks) || !idx.tracks.length) throw new Error(bad);
+    if (12 + n + idx.tracks.reduce((a, t) => a + (+t.size || 0), 0) > file.size) throw new Error('El archivo está incompleto: se cortó al copiarlo o al mandarlo');
+    const old = await db.byKind('music');
+    let off = 12 + n, added = 0, had = 0, cuts = 0, k = 0;
+    for (const t of idx.tracks) {
+      const size = +t.size || 0, from = off; off += size;
+      busy('Guardando ' + t.name + '…', k++ / idx.tracks.length);
+      const key = songKey(t.name), dur = +t.duration || 0;
+      const same = old.filter((o) => songKey(o.name) === key || songKey(o.group) === key);
+      if (same.some((o) => Math.abs((o.duration || 0) - dur) < 2)) { had++; continue; } // ya está completa en este teléfono
+      const blob = new Blob([await file.slice(from, from + size).arrayBuffer()], { type: t.mime || 'audio/mpeg' });
+      const points = (Array.isArray(t.points) && t.points.length ? t.points : [0]).map((x) => ({ t: Math.max(0, +x || 0) }));
+      const rec = { id: db.uid(), kind: 'music', name: t.name, group: t.name, blob, start: points[0].t, sel: 0, points, enabled: true, duration: dur, created: Date.now() + k };
+      if (Array.isArray(t.peaks) && t.peaks.length) rec.peaks = t.peaks;
+      await db.put('assets', rec);
+      added++;
+      for (const o of same) if (o.enabled !== false) { await db.put('assets', { ...o, enabled: false }); cuts++; }
+    }
+    busy(false);
+    await loadTracks();
+    renderMusicList();
+    save();
+    alert((added ? (added === 1 ? 'Se agregó 1 canción completa.' : 'Se agregaron ' + added + ' canciones completas.') : 'No había canciones nuevas.') +
+      (had ? ' ' + (had === 1 ? '1 ya estaba' : had + ' ya estaban') + ' en este teléfono.' : '') +
+      (cuts ? (cuts === 1 ? ' Se apagó 1 corte viejo' : ' Se apagaron ' + cuts + ' cortes viejos') + ' de esas canciones (siguen guardados: los podés borrar con 🗑).' : ''));
+  } catch (e) {
+    console.error(e);
+    busy(false);
+    toast('No se pudieron traer las canciones: ' + (e && e.name === 'QuotaExceededError' ? 'no hay espacio en el teléfono' : (e && e.message) || e), 7000);
+  }
 }
 
 function windowLength() { return Math.max(1, finalDuration(state.settings.timeline, state.settings.capture.seconds)); }
@@ -608,9 +671,20 @@ function renderMusicList() {
 }
 // Solo se guarda la forma de onda (antes quedaba cada canción entera decodificada en memoria: ~80 MB por canción,
 // y el iPhone cerraba la app). Se guarda la promesa: dos dibujos a la vez no decodifican dos veces.
+// La forma de onda queda guardada con la canción (y las del archivo de la PC ya la traen): se calcula una sola vez.
+// Las que faltan se decodifican de a una, no todas juntas: con 8 canciones completas a la vez el iPhone se queda sin memoria.
+const peaksOf = (d) => Array.from(waveformPeaks(d, 240), (v) => +v.toFixed(3));
+let peaksQueue = Promise.resolve();
 async function getPeaks(t) {
+  if (Array.isArray(t.peaks) && t.peaks.length) return t.peaks;
   if (!state.decodedCache.has(t.id)) {
-    const job = decodeAudio(t.blob).then(async (d) => { const had = Array.isArray(t.points) && t.points.length; await ensurePoints(t, d); if (!had) renderSummary(); return waveformPeaks(d, 240); });
+    const job = (peaksQueue = peaksQueue.catch(() => {}).then(() => decodeAudio(t.blob)).then(async (d) => {
+      const had = Array.isArray(t.points) && t.points.length;
+      t.peaks = peaksOf(d);
+      await ensurePoints(t, d);
+      if (had) { try { await db.put('assets', t); } catch (e) { /* */ } } else renderSummary();
+      return t.peaks;
+    }));
     state.decodedCache.set(t.id, job);
     job.catch(() => state.decodedCache.delete(t.id));
   }
@@ -737,6 +811,7 @@ function switchToProfile(name) {
 // Lo que el archivo no trae (velocidades, efectos, arranque, cierre con logo) se copia del evento que estaba elegido.
 // { format: 'booth360-evento', name, settings: {...}, onlyTheseTracks, tracks: [{ name, start, duration, mime, data (base64) }] }
 async function importEventFile(file) {
+  if (await isMusicPack(file)) return importMusicPack(file); // (si eligen acá el archivo de canciones, se importa igual)
   let pkg;
   try { pkg = JSON.parse(await file.text()); } catch (e) { toast('Ese archivo no es un evento de Booth 360'); return; }
   if (!pkg || pkg.format !== 'booth360-evento' || !pkg.name) { toast('Ese archivo no es un evento de Booth 360'); return; }
@@ -1149,6 +1224,7 @@ function bindSettings() {
 
   // música
   $('musicFile').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
+  $('musicPack').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
   $('musicBeat').checked = s.music.beatSync !== false; $('musicBeat').onchange = (e) => { s.music.beatSync = e.target.checked; save(); };
 
   // duración y arranque

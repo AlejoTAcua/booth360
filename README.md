@@ -53,6 +53,9 @@ Con la beta prendida aparecen (cada una con su interruptor, marcado BETA):
 
 ## Novedades (diciembre 2026)
 
+- **Todas las canciones de una vez** (v17): `node herramientas\armar-musica.js "G:\MiFotocabina\Musica 360"` junta las canciones completas de la carpeta en un solo archivo `Canciones JUALBE.musica360`, con los puntos fuertes y la forma de onda ya calculados en la PC. Ese archivo se pasa una vez a cada teléfono (WhatsApp, Drive, AirDrop) y se trae desde **Preparar evento → Música → Traer todas mis canciones**. Solo agrega canciones: no toca el evento, saltea las que ya están y apaga (sin borrar) los cortes viejos de esas mismas canciones. Cuando hay canciones nuevas se arma el archivo otra vez y se vuelve a traer. Las canciones no van en la app publicada: es pública y la música tiene dueño.
+- **Canciones completas sin cargar el teléfono** (v17): de un MP3 largo se decodifica solo el tramo que usa el video (`decodeMusicWindow` en `js/audio.js`) en vez de la canción entera (unos 80 MB de memoria), y la forma de onda de cada canción queda guardada en lugar de recalcularse cada vez que se abre Música. Prueba: `test\canciones.js`.
+
 - **Pantallas nuevas, pensadas para el personal**: el inicio tiene solo el evento, **Grabar 360** y **Galería y compartir**. Todo lo demás pasó a **Preparar evento**, con seguro (hay que dejarlo apretado).
 - **Colores por función**: rosa = la acción de la pantalla (una sola), gris con borde = acciones comunes, texto subrayado = lo que se usa poco, rojo sin relleno = borrar, turquesa = lo que está elegido o prendido.
 - **Evento = perfil**: siempre hay un evento elegido y los cambios se guardan solos en él (ya no hay botón “Guardar”).

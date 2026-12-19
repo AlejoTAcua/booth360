@@ -22,6 +22,34 @@ export async function decodeAudio(blob) {
   });
 }
 
+// Decodifica solo el tramo de la canción que va a usar el video. Una canción completa decodificada entera ocupa unos
+// 80 MB de memoria (4 minutos en estéreo) y el iPhone puede cerrar la app o dejar el video sin música; el tramo son
+// pocos MB. Sirve para los MP3 largos (sus cuadros se pueden separar sin recodificar nada). En cualquier otro caso, o
+// si algo falla, se decodifica la canción entera como siempre.
+// Devuelve { decoded, start, windowed }: `start` es el punto pedido, medido dentro de lo que se decodificó.
+export async function decodeMusicWindow(blob, start, need) {
+  start = +start || 0;
+  try {
+    const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+    const track = await input.getPrimaryAudioTrack();
+    if (track && (await track.getCodec()) === 'mp3') {
+      const total = await track.computeDuration();
+      if (total > need + 30) {
+        const from = Math.max(0, fitStart(start, total, need) - 1.5);
+        const to = Math.min(total, from + need + 3);
+        const sink = new EncodedPacketSink(track);
+        let p = await sink.getKeyPacket(from) || await sink.getFirstPacket();
+        const t0 = p ? p.timestamp : 0;
+        const parts = [];
+        while (p && p.timestamp < to) { parts.push(p.data); p = await sink.getNextPacket(p); }
+        const decoded = await decodeAudio(new Blob(parts, { type: 'audio/mpeg' }));
+        if (decoded.duration >= to - t0 - 1) return { decoded, start: Math.max(0, start - t0), windowed: true };
+      }
+    }
+  } catch (e) { console.warn('Tramo de la canción (se usa la canción entera):', e); }
+  return { decoded: await decodeAudio(blob), start, windowed: false };
+}
+
 // Picos para dibujar la forma de onda.
 export function waveformPeaks(buffer, n = 300) {
   const ch = buffer.getChannelData(0);

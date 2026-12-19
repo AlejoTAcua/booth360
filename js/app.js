@@ -5,6 +5,7 @@ import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
 import { decodeAudio, waveformPeaks, audioContext } from './audio.js';
+import { openMusicIndex, fetchSong, savedMusicKey, saveMusicKey, normKey } from './musica.js';
 import { findHighlights } from './highlights.js';
 import { FRAMES, drawFrame } from './frames.js';
 import { drawQr } from './qr.js';
@@ -548,6 +549,56 @@ async function isMusicPack(file) {
 const songKey = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
   .replace(/[([][^)\]]*(official|oficial|video|letra|lyrics|audio)[^)\]]*[)\]]/g, '')
   .replace(/\(\s*\d+(\s*s)?\s*\)\s*$/, '').replace(/[^a-z0-9]+/g, '');
+// Guarda en el teléfono las canciones de una lista (la del archivo .musica360 o la que se baja cifrada). `getBlob`
+// trae el contenido de una canción y solo se llama para las que faltan.
+async function addSongs(tracks, getBlob, verb) {
+  const old = await db.byKind('music');
+  let added = 0, had = 0, cuts = 0, k = 0;
+  try {
+    for (const t of tracks) {
+      const key = songKey(t.name), dur = +t.duration || 0;
+      const same = old.filter((o) => songKey(o.name) === key || songKey(o.group) === key);
+      k++;
+      if (same.some((o) => Math.abs((o.duration || 0) - dur) < 2)) { had++; continue; } // ya está completa en este teléfono
+      busy(verb + ' ' + t.name + '… (' + k + ' de ' + tracks.length + ')', (k - 1) / tracks.length);
+      const blob = await getBlob(t);
+      const points = (Array.isArray(t.points) && t.points.length ? t.points : [0]).map((x) => ({ t: Math.max(0, +x || 0) }));
+      const rec = { id: db.uid(), kind: 'music', name: t.name, group: t.name, blob, start: points[0].t, sel: 0, points, enabled: true, duration: dur, created: Date.now() + k };
+      if (Array.isArray(t.peaks) && t.peaks.length) rec.peaks = t.peaks;
+      await db.put('assets', rec);
+      added++;
+      for (const o of same) if (o.enabled !== false) { await db.put('assets', { ...o, enabled: false }); cuts++; }
+    }
+  } finally {
+    // (si se corta por la mitad, las que ya entraron quedan y se ven)
+    busy(false);
+    if (added || cuts) { await loadTracks(); renderMusicList(); save(); }
+  }
+  alert((added ? (added === 1 ? 'Se agregó 1 canción completa.' : 'Se agregaron ' + added + ' canciones completas.') : 'No había canciones nuevas.') +
+    (had ? ' ' + (had === 1 ? '1 ya estaba' : had + ' ya estaban') + ' en este teléfono.' : '') +
+    (cuts ? (cuts === 1 ? ' Se apagó 1 corte viejo' : ' Se apagaron ' + cuts + ' cortes viejos') + ' de esas canciones (siguen guardados: los podés borrar con 🗑).' : ''));
+}
+// "Bajar mis canciones": las canciones cifradas publicadas al lado de la app (js/musica.js). La clave se pide una
+// sola vez en cada teléfono; si no es la correcta no se guarda y no se baja nada.
+async function downloadSongs() {
+  let pass = savedMusicKey();
+  const asked = !pass;
+  if (!pass) {
+    pass = normKey(prompt('Escribí o pegá la clave de tus canciones.\nSe pide una sola vez en este teléfono.') || '');
+    if (!pass) return;
+  }
+  try {
+    busy('Buscando tus canciones…');
+    const { key, tracks } = await openMusicIndex(pass);
+    if (asked) saveMusicKey(pass);
+    await addSongs(tracks, (t) => fetchSong(key, t), 'Bajando');
+  } catch (e) {
+    console.error(e);
+    busy(false);
+    if (e && e.code === 'clave') { saveMusicKey(''); toast(asked ? 'Esa clave no es la correcta. Revisala y probá de nuevo.' : 'La clave guardada en este teléfono ya no sirve (se cambió). Tocá de nuevo y escribí la nueva.', 8000); }
+    else toast('No se pudieron bajar las canciones: ' + (e && e.name === 'QuotaExceededError' ? 'no hay espacio en el teléfono' : (e && e.message) || e), 7000);
+  }
+}
 async function importMusicPack(file) {
   try {
     busy('Leyendo el archivo de canciones…');
@@ -562,29 +613,10 @@ async function importMusicPack(file) {
     try { idx = JSON.parse(await file.slice(12, 12 + n).text()); } catch (e) { /* */ }
     if (!idx || idx.format !== 'booth360-musica' || !Array.isArray(idx.tracks) || !idx.tracks.length) throw new Error(bad);
     if (12 + n + idx.tracks.reduce((a, t) => a + (+t.size || 0), 0) > file.size) throw new Error('El archivo está incompleto: se cortó al copiarlo o al mandarlo');
-    const old = await db.byKind('music');
-    let off = 12 + n, added = 0, had = 0, cuts = 0, k = 0;
-    for (const t of idx.tracks) {
-      const size = +t.size || 0, from = off; off += size;
-      busy('Guardando ' + t.name + '…', k++ / idx.tracks.length);
-      const key = songKey(t.name), dur = +t.duration || 0;
-      const same = old.filter((o) => songKey(o.name) === key || songKey(o.group) === key);
-      if (same.some((o) => Math.abs((o.duration || 0) - dur) < 2)) { had++; continue; } // ya está completa en este teléfono
-      const blob = new Blob([await file.slice(from, from + size).arrayBuffer()], { type: t.mime || 'audio/mpeg' });
-      const points = (Array.isArray(t.points) && t.points.length ? t.points : [0]).map((x) => ({ t: Math.max(0, +x || 0) }));
-      const rec = { id: db.uid(), kind: 'music', name: t.name, group: t.name, blob, start: points[0].t, sel: 0, points, enabled: true, duration: dur, created: Date.now() + k };
-      if (Array.isArray(t.peaks) && t.peaks.length) rec.peaks = t.peaks;
-      await db.put('assets', rec);
-      added++;
-      for (const o of same) if (o.enabled !== false) { await db.put('assets', { ...o, enabled: false }); cuts++; }
-    }
-    busy(false);
-    await loadTracks();
-    renderMusicList();
-    save();
-    alert((added ? (added === 1 ? 'Se agregó 1 canción completa.' : 'Se agregaron ' + added + ' canciones completas.') : 'No había canciones nuevas.') +
-      (had ? ' ' + (had === 1 ? '1 ya estaba' : had + ' ya estaban') + ' en este teléfono.' : '') +
-      (cuts ? (cuts === 1 ? ' Se apagó 1 corte viejo' : ' Se apagaron ' + cuts + ' cortes viejos') + ' de esas canciones (siguen guardados: los podés borrar con 🗑).' : ''));
+    let off = 12 + n;
+    const at = new Map();
+    for (const t of idx.tracks) { at.set(t, off); off += +t.size || 0; }
+    await addSongs(idx.tracks, async (t) => new Blob([await file.slice(at.get(t), at.get(t) + (+t.size || 0)).arrayBuffer()], { type: t.mime || 'audio/mpeg' }), 'Guardando');
   } catch (e) {
     console.error(e);
     busy(false);
@@ -1225,6 +1257,7 @@ function bindSettings() {
   // música
   $('musicFile').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
   $('musicPack').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
+  $('btnMusicCloud').onclick = () => downloadSongs();
   $('musicBeat').checked = s.music.beatSync !== false; $('musicBeat').onchange = (e) => { s.music.beatSync = e.target.checked; save(); };
 
   // duración y arranque

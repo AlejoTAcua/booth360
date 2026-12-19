@@ -1,10 +1,10 @@
 // Service worker: la app funciona sin conexión una vez cargada.
 // Abre desde la caché al instante (aunque el Wi-Fi del salón no tenga internet) y se actualiza por detrás:
 // la versión nueva se usa la próxima vez que se abre. Para publicar cambios, subí VERSION.
-const VERSION = 'booth360-v17';
+const VERSION = 'booth360-v18';
 const SHELL = [
   './', './index.html', './css/app.css', './css/fonts.css', './manifest.webmanifest',
-  './js/app.js', './js/capture.js', './js/render.js', './js/effects.js', './js/overlay.js', './js/audio.js', './js/db.js', './js/settings.js', './js/beats.js', './js/highlights.js', './js/frames.js', './js/qr.js', './js/drive.js',
+  './js/app.js', './js/capture.js', './js/render.js', './js/effects.js', './js/overlay.js', './js/audio.js', './js/db.js', './js/settings.js', './js/beats.js', './js/highlights.js', './js/frames.js', './js/qr.js', './js/drive.js', './js/musica.js',
   './vendor/mediabunny.min.mjs', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-180.png',
   './fonts/great-vibes-latin-400-normal.woff2',
   './fonts/dancing-script-latin-400-normal.woff2',
@@ -27,6 +27,8 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
+  // Solo lo de la app: lo demás del mismo sitio (las canciones cifradas, que pesan y ya se guardan en el teléfono) no se copia acá.
+  if (url.pathname.includes('/booth360-musica/') || !url.pathname.startsWith(new URL(self.registration.scope).pathname)) return;
   e.respondWith((async () => {
     const cache = await caches.open(VERSION);
     const hit = await cache.match(req, { ignoreSearch: true }) || (req.mode === 'navigate' ? await cache.match('./index.html') : null);

@@ -150,8 +150,9 @@
       <summary><b>Música</b><small id="tMusic"></small></summary>
       <p class="muted small">Agregá canciones completas. La app le busca a cada una hasta 4 puntos fuertes (el estribillo, donde entra el ritmo…) y cada video usa uno distinto al azar: con 5 canciones tenés unas 20 opciones. Tocá un punto para escucharlo, o movelo sobre la onda.</p>
       <label class="btn file wide">＋ Agregar canción (MP3 o M4A, desde Archivos)<input type="file" id="musicFile" multiple hidden></label>
-      <label class="btn file small wide" style="margin-top:10px">📦 Traer todas mis canciones (archivo .musica360)<input type="file" id="musicPack" hidden></label>
-      <p class="muted small">El archivo .musica360 se arma en la PC con todas las canciones juntas: se pasa una sola vez a cada teléfono y no hay que agregarlas de a una.</p>
+      <button id="btnMusicCloud" class="btn small wide" style="margin-top:10px">☁ Bajar mis canciones (con mi clave)</button>
+      <p class="muted small">Baja de internet todas tus canciones juntas. La clave se pide una sola vez en cada teléfono; después, tocá de nuevo cuando haya canciones nuevas.</p>
+      <label class="btn file small wide tertiary">📦 Sin internet: traerlas de un archivo .musica360<input type="file" id="musicPack" hidden></label>
       <div id="musicList"></div>
       <label class="switch"><input type="checkbox" id="musicBeat"><span>Cambios de velocidad al ritmo de la música</span></label>
     </details>

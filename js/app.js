@@ -1,6 +1,6 @@
 import { db } from './db.js';
 import { BETA, setBeta, loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize, isOnePass } from './settings.js';
-import { support, openCamera, closeCamera, cameraSettings, recordClip } from './capture.js';
+import { support, openCamera, closeCamera, cameraSettings, recordClip, startTorch, stopTorch } from './capture.js';
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
@@ -73,7 +73,7 @@ function renderSummary() {
   $('tSpeed').textContent = 'graba ' + s.capture.seconds + ' s · video de ' + fmtSec(dur) + ' · ' + (preset ? preset.name : 'a mi medida');
   $('tFx').textContent = (fx ? fx.name : '-') + (look && look.id !== 'none' ? ' · ' + look.name : '');
   $('tStart').textContent = 'cuenta de ' + s.capture.countdown + ' s' + (s.capture.motionStart ? ' · arranca al girar' : '');
-  $('tDevice').textContent = 'calidad ' + (s.output.res === '1080' ? 'alta' : 'normal') + ' · cámara ' + (s.capture.facing === 'user' ? 'frontal' : 'trasera');
+  $('tDevice').textContent = 'calidad ' + (s.output.res === '1080' ? 'alta' : 'normal') + ' · cámara ' + (s.capture.facing === 'user' ? 'frontal' : 'trasera') + (flashMode() ? ' · flash ' + (flashMode() === 'on' ? 'fijo' : 'titila') : '');
   const hw = $('homeWarn');
   const warns = [];
   if (!musicOn) warns.push('⚠ Este evento no tiene música cargada: los videos van a salir sin música.');
@@ -232,7 +232,7 @@ async function goRecord() {
     await cam.play().catch(() => {});
     camOpen = true;
     const st = cameraSettings() || settings;
-    $('camInfo').textContent = `Cámara: ${st.width || '?'}×${st.height || '?'} · ${st.frameRate ? Math.round(st.frameRate) : '?'} fps`;
+    $('camInfo').textContent = `Cámara: ${st.width || '?'}×${st.height || '?'} · ${st.frameRate ? Math.round(st.frameRate) : '?'} fps` + (flashMode() ? ' · 💡 flash ' + (flashMode() === 'on' ? 'fijo' : 'titila') : '');
     $('btnShutter').disabled = false;
   } catch (e) {
     console.error(e);
@@ -242,6 +242,22 @@ async function goRecord() {
   }
 }
 function stopCamera() { closeCamera(); camStream = null; camOpen = false; $('cam').srcObject = null; }
+
+// Flash mientras graba: 'blink' (titila), 'on' (fijo) o null. Solo la cámara trasera tiene flash.
+function flashMode() {
+  const c = state.settings.capture;
+  return c.facing !== 'user' && (c.flash === 'blink' || c.flash === 'on') ? c.flash : null;
+}
+// Lo que se anota en el video sobre el flash, para poder saber desde la galería qué pasó en ese teléfono.
+function flashNote(run) {
+  if (!run) return '';
+  // (que el teléfono acepte los pedidos no asegura que la luz haya prendido: por eso se anota también qué dice la cámara)
+  const cam = (run.hint ? ' · la cámara dice que tiene flash' : ' · la cámara no dice que tenga flash') + (run.changed ? ' · la cámara cambió de ' + run.before + ' a ' + run.after : '');
+  if (!run.ok) return 'no anduvo: ' + (run.error || 'el teléfono no lo aceptó') + cam;
+  return (run.mode === 'on' ? 'prendido fijo' : 'titiló, ' + run.ok + ' cambios') + (run.fails ? ', ' + run.fails + ' fallaron (' + run.error + ')' : '')
+    + (run.skipped ? ', ' + run.skipped + ' salteados' : '') + (run.offOk === false ? ' · ⚠ no confirmó que se apagó' : '') + cam;
+}
+let flashWarned = false; // (si el flash no anda, se avisa una sola vez: no en cada video de la fiesta)
 
 async function startCountdownAndRecord() {
   if (recording) return;
@@ -293,19 +309,24 @@ async function countdownAndRecord() {
   let clip;
   stopRequested = false; // (lo que se apretó durante la cuenta regresiva no corta la grabación)
   capturing = true;
+  // El flash va solo mientras graba de verdad (no en la cuenta regresiva ni al editar). Nada de esto se espera ni
+  // puede tirar un error: si el flash falla o se cuelga, la grabación sigue igual. Se apaga al terminar de grabar y,
+  // por las dudas, en cualquier salida (error, ✕, corte con el control).
+  const flash = flashMode() ? startTorch(flashMode()) : null;
+  state.lastFlash = flash;
   try {
     clip = await recordClip($('cam'), {
       seconds: s.capture.seconds, fps: s.capture.fps,
       shouldStop: () => stopRequested,
       onProgress: (p) => { $('recBarFill').style.width = `${p * 100}%`; },
-      onStatus: (st) => { if (st === 'finalizing') $('recStatus').textContent = 'Guardando…'; },
+      onStatus: (st) => { if (st === 'finalizing') { stopTorch(); $('recStatus').textContent = 'Guardando…'; } },
     });
   } catch (e) {
     console.error(e);
     toast('Error al grabar: ' + (e.message || e), 5000);
     $('recBar').classList.remove('on'); $('recStatus').textContent = ''; $('btnShutter').disabled = false;
     return;
-  }
+  } finally { stopTorch(); }
   capturing = false;
   $('recBar').classList.remove('on');
   if (cancelled()) return;
@@ -316,7 +337,7 @@ async function countdownAndRecord() {
   $('recStatus').textContent = 'Guardando…';
   try { rawId = await saveRaw(clip); } catch (e) { console.warn('No se pudo guardar lo grabado antes de editar', e); }
   $('recStatus').textContent = '';
-  await processClip(clip, 'record', { rawId });
+  await processClip(clip, 'record', { rawId, flash });
 }
 async function saveRaw(clip) {
   const id = db.uid();
@@ -355,12 +376,14 @@ async function processClip(clip, from, opts = {}) {
     busy(false);
     if (music && !res.audio) console.warn('El video salió sin música:', res.audioError);
     let savedId = null;
+    const flash = from === 'record' ? opts.flash : null;
+    if (flash && flash.done) await Promise.race([flash.done, wait(3000)]);
     if (from === 'record' || from === 'edit') {
       try {
         savedId = db.uid();
         // (con el puente de Drive puesto, el video se sube solo y el resultado muestra su QR)
         var cloud = BETA && driveReady(s.output) ? { name: shareName(videoName('360')), event: s.profileName || s.eventName || 'Evento', done: false } : null;
-        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), from: opts.srcId || null });
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), ...(flash ? { flash: flashNote(flash) } : {}), from: opts.srcId || null });
       } catch (e) {
         console.warn(e);
         savedId = null;
@@ -373,6 +396,7 @@ async function processClip(clip, from, opts = {}) {
     if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
     // (si la canción elegida no entró en el video, se avisa: antes salía mudo sin decir nada)
     if (music && !res.audio) $('resultInfo').textContent = '⚠ Este video salió sin música' + (res.audioError ? ': ' + res.audioError : '') + '. Probá con otra canción (MP3 o M4A).';
+    if (flash && !flash.ok && !flashWarned) { flashWarned = true; toast('💡 El flash no anduvo en este teléfono. El video se grabó bien igual.', 6000); }
     if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, null, opts.rawRec || null, res.thumbClean);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
@@ -1403,7 +1427,14 @@ function bindSettings() {
 
   // este teléfono (avanzado): calidad = cámara + video final + peso, todo junto
   chips($('qualityChips'), [['720', 'Normal'], ['1080', 'Alta (pesa más y tarda más)']], () => (s.output.res === '1080' ? '1080' : '720'), (v) => { s.output.res = v; s.capture.res = v; s.output.mbps = v === '1080' ? 10 : 5; save(); });
-  chips($('facingChips'), [['environment', 'Trasera'], ['user', 'Frontal (selfie)']], () => (s.capture.facing === 'user' ? 'user' : 'environment'), (v) => { s.capture.facing = v; save(); });
+  chips($('facingChips'), [['environment', 'Trasera'], ['user', 'Frontal (selfie)']], () => (s.capture.facing === 'user' ? 'user' : 'environment'), (v) => { s.capture.facing = v; save(); flashHelp(); });
+  const flashHelp = () => {
+    $('flashNote').textContent = s.capture.facing === 'user' ? 'La cámara frontal no tiene flash: esto solo anda con la trasera.'
+      : flashMode() === 'blink' ? 'Mientras graba, el flash titila despacio (un destello cada segundo y pico). La luz se ve en el video: hacé un video de prueba antes del evento.'
+      : flashMode() === 'on' ? 'Mientras graba, el flash queda prendido. Hacé un video de prueba antes del evento.' : '';
+  };
+  chips($('flashChips'), [['off', 'Apagado'], ['blink', 'Titila'], ['on', 'Fijo']], () => (s.capture.flash === 'blink' || s.capture.flash === 'on' ? s.capture.flash : 'off'), (v) => { s.capture.flash = v; save(); flashHelp(); });
+  flashHelp();
   $('capFps60').checked = +s.capture.fps >= 60; $('capFps60').onchange = (e) => { s.capture.fps = e.target.checked ? 60 : 30; save(); };
   chips($('resultSecChips'), [[30, '30 s'], [60, '1 minuto'], [120, '2 minutos'], [0, 'Nunca']], () => +s.output.resultSeconds || 0, (v) => { s.output.resultSeconds = v; save(); });
   chips($('idleSecChips'), [[60, '1 minuto'], [120, '2 minutos'], [300, '5 minutos'], [0, 'Nunca']], () => +s.output.idleSeconds || 0, (v) => { s.output.idleSeconds = v; save(); touch(); });
@@ -1839,7 +1870,7 @@ async function renderGallery() {
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
       state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v; state.viewing.cloud = v.cloud || null; showQr();
       $('btnEditThis').classList.toggle('hidden', v.kind === 'edited');
-      $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}${audioLabel(v) ? ' · ' + audioLabel(v) : ''}`;
+      $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}${audioLabel(v) ? ' · ' + audioLabel(v) : ''}${v.flash ? ' · 💡 flash: ' + v.flash : ''}`;
     };
   }
   updateSelBar();
@@ -2069,6 +2100,7 @@ async function init() {
   $('homeHint').classList.toggle('hidden', installed);
   bindIdle();
   renderPresets(); renderSegments(); bindSettings(); bindProfiles(); renderMusicList(); renderSummary(); checkSupport(); updateMotionUi();
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTorch(); });
   window.__booth = state; // para depuración
 }
 

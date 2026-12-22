@@ -57,6 +57,7 @@ export async function openCamera({ fps = 30, res = '720', facing = 'environment'
 }
 
 export function closeCamera() {
+  stopTorch(); // (cerrar la cámara apaga el flash; esto solo corta el parpadeo)
   if (currentStream) {
     currentStream.getTracks().forEach(t => t.stop());
     currentStream = null;
@@ -69,6 +70,114 @@ export function cameraSettings() {
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+// ---- Flash: la linterna de la cámara trasera, mientras graba ----
+// Se maneja pidiéndole a la cámara { advanced: [{ torch }] }. En el iPhone no hay forma confiable de saber antes si
+// anda (lo que la cámara dice de sí misma viene mal informado), así que se prueba y se anota lo que pasó. Ojo: que la
+// cámara acepte el pedido no asegura que la luz prenda (la norma deja aceptar sin hacer nada); por eso el informe
+// también guarda si la cámara dice tener flash (hint).
+// Reglas, para que el flash nunca le cueste un video a nadie:
+//  - la grabación nunca espera al flash: los pedidos salen y siguen solos;
+//  - van de a uno: si el anterior todavía no contestó, ese parpadeo se saltea;
+//  - cada pedido tiene un tiempo límite (uno colgado no traba a los que siguen);
+//  - si el teléfono rechaza los primeros pedidos, no se insiste;
+//  - "apagar" va siempre al final, después de lo que esté en curso, y se reintenta si falla.
+// Titila despacio a propósito: prende 0,6 s y apaga 0,6 s (un destello cada 1,2 s). En las partes rápidas del video
+// eso se acelera: a 3×, la velocidad más alta que deja elegir la app, quedan 2,5 destellos por segundo. Más de 3 por
+// segundo puede hacerle mal a una persona con epilepsia fotosensible: si se agregan velocidades, revisar esto.
+export const TORCH_BLINK_MS = 600;
+const TORCH_TIMEOUT_MS = 1500;
+let torchChain = Promise.resolve();
+let torchPending = 0;
+let torchTimer = null;
+let torchRun = null; // el informe de la grabación en curso
+
+function torchTrack() {
+  const t = currentStream && currentStream.getVideoTracks()[0];
+  return t && t.readyState === 'live' ? t : null;
+}
+function camShape(t) {
+  try { const s = t.getSettings(); return `${s.width || '?'}×${s.height || '?'} a ${s.frameRate ? Math.round(s.frameRate) : '?'} fps`; } catch (e) { return ''; }
+}
+function torchError(e) {
+  if (!e) return 'el teléfono no contestó';
+  return String((e.name && e.name !== 'Error' ? e.name + ': ' : '') + (e.message || e.constraint || e)).slice(0, 90);
+}
+// Un pedido, con tiempo límite. err queda en null si se venció el tiempo. Va solo en la forma { advanced: [...] }: la
+// forma simple ({ torch }) es un "si se puede", y una cámara sin flash la acepta sin hacer nada (parecería que anduvo).
+function torchAsk(track, on) {
+  return new Promise((resolve) => {
+    let done = false;
+    const end = (ok, err) => { if (done) return; done = true; clearTimeout(timer); resolve({ ok, err }); };
+    const timer = setTimeout(() => end(false, null), TORCH_TIMEOUT_MS);
+    try {
+      Promise.resolve(track.applyConstraints({ advanced: [{ torch: on }] })).then(() => end(true), (e) => end(false, e || new Error('rechazado')));
+    } catch (e) { end(false, e); }
+  });
+}
+function torchSend(on, run) {
+  torchPending++;
+  const p = torchChain.then(async () => {
+    const track = torchTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return { ok: false, err: new Error('la cámara no está abierta') };
+    return torchAsk(track, on);
+  }).then((r) => {
+    torchPending--;
+    if (run) {
+      run.sent++;
+      if (r.ok) run.ok++; else { run.fails++; run.error = torchError(r.err); }
+    }
+    return r.ok;
+  }, () => { torchPending--; return false; });
+  torchChain = p;
+  return p;
+}
+// Empieza a titilar ('blink') o prende fijo ('on'). No espera nada y nunca tira un error. Devuelve el informe, que
+// se va completando solo: { mode, sent, ok, fails, skipped, error, gaveUp, hint, before, after, changed, offOk }.
+export function startTorch(mode) {
+  try {
+    stopTorch();
+    const track = torchTrack();
+    const run = { mode, sent: 0, ok: 0, fails: 0, skipped: 0, error: '', gaveUp: false, ended: false, hint: false, before: track ? camShape(track) : '', after: '', changed: false };
+    try { const c = track && track.getCapabilities ? track.getCapabilities() : null; run.hint = !!(c && c.torch); } catch (e) { /* */ }
+    if (!track) { run.error = 'la cámara no está abierta'; run.ended = true; return run; }
+    torchRun = run;
+    let want = true;
+    const beat = () => {
+      if (run.ended) return;
+      // (el teléfono rechazó los primeros pedidos y nunca aceptó ninguno: no se insiste)
+      if (!run.ok && run.fails >= 2) { run.gaveUp = true; if (torchTimer) { clearInterval(torchTimer); torchTimer = null; } return; }
+      if (torchPending > 0) { run.skipped++; return; }
+      torchSend(want, run);
+      want = !want;
+    };
+    beat();
+    if (mode === 'blink') torchTimer = setInterval(beat, TORCH_BLINK_MS);
+    return run;
+  } catch (e) { return null; }
+}
+// Termina: deja de titilar y apaga. Tampoco espera ni tira errores; run.done avisa cuando el flash ya quedó apagado.
+export function stopTorch() {
+  if (torchTimer) { clearInterval(torchTimer); torchTimer = null; }
+  const run = torchRun;
+  torchRun = null;
+  if (!run || run.ended) return run;
+  run.ended = true;
+  const track = torchTrack();
+  run.done = (async () => {
+    // Apagar: una vez siempre (un pedido que pareció fallar pudo haber prendido igual) y, si el flash llegó a
+    // prenderse alguna vez, hasta 3 intentos.
+    for (let i = 0; i < 3; i++) {
+      run.offOk = await torchSend(false, null);
+      if (run.offOk || !run.ok || !torchTrack()) break;
+      await sleep(300);
+    }
+    if (track) run.after = camShape(track);
+    run.changed = !!(run.before && run.after && run.before !== run.after);
+    return run;
+  })().catch(() => run);
+  return run;
+}
 
 /**
  * Graba `seconds` segundos del <video> en vivo y devuelve { blob, fps, seconds, width, height, frames }.

@@ -319,7 +319,7 @@ async function countdownAndRecord() {
 }
 async function saveRaw(clip) {
   const id = db.uid();
-  await db.put('videos', { id, created: Date.now(), kind: 'raw', name: videoName('sin_editar'), blob: clip.blob, size: clip.blob.size, duration: clip.seconds, fps: clip.fps, width: clip.width, height: clip.height, frames: clip.frames });
+  await db.put('videos', { id, created: Date.now(), kind: 'raw', name: videoName('sin_editar'), blob: clip.blob, size: clip.blob.size, duration: clip.seconds, fps: clip.fps, width: clip.width, height: clip.height, frames: clip.frames, ...eventNote() });
   return id;
 }
 // Mientras graba o edita, se le pide al teléfono que no apague la pantalla sola.
@@ -359,19 +359,19 @@ async function processClip(clip, from, opts = {}) {
         savedId = db.uid();
         // (con el puente de Drive puesto, el video se sube solo y el resultado muestra su QR)
         var cloud = BETA && driveReady(s.output) ? { name: shareName(videoName('360')), event: s.profileName || s.eventName || 'Evento', done: false } : null;
-        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), from: opts.srcId || null });
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), from: opts.srcId || null });
       } catch (e) {
         console.warn(e);
         savedId = null;
         toast('No entra en la galería (poco espacio): el video igual se puede compartir. Borrá videos viejos en Galería.', 6000);
       }
     }
-    showResult(res, music);
+    showResult(res, music); touch(); // (el tiempo para cerrarlo solo se cuenta desde que aparece el resultado)
     if (savedId) { state.viewing.id = savedId; state.viewing.kind = 'edited'; if (cloud) { state.viewing.cloud = cloud; showQr(); pumpUploads(); } }
     if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
     // (si la canción elegida no entró en el video, se avisa: antes salía mudo sin decir nada)
     if (music && !res.audio) $('resultInfo').textContent = '⚠ Este video salió sin música' + (res.audioError ? ': ' + res.audioError : '') + '. Probá con otra canción (MP3 o M4A).';
-    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId);
+    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, null, opts.rawRec || null);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
     busy(false);
@@ -392,6 +392,13 @@ async function processClip(clip, from, opts = {}) {
 function audioNote(music, res) {
   return { music: music ? music.name : '', audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '', audioPath: (music && res.audioPath) || '' };
 }
+// De qué evento es un video: el nombre del evento y el texto que tenía puesto cuando se grabó. Es lo que separa bien
+// un evento de otro en la galería (la hora sola no alcanza: dos eventos pueden estar a 20 minutos, y un mismo evento
+// puede tener una pausa larga).
+function eventNote() {
+  const s = state.settings, o = s.overlay || {};
+  return { event: s.eventName || '', label: o.textOn ? String(o.text || '').trim().replace(/\s*\n\s*/g, ' ').slice(0, 60) : '' };
+}
 function audioLabel(v) {
   if (v.kind !== 'edited' || v.audio === undefined) return '';
   if (v.audio === true) return '🎵 ' + v.music + (v.audioPath ? ' (' + v.audioPath + ')' : '');
@@ -408,13 +415,16 @@ async function lowSpace() { const u = await db.usage().catch(() => null); return
 // El video sin editar se guarda siempre, achicado, mientras se mira el resultado (no hace esperar a nadie).
 // rawId: lo grabado tal cual, que se guardó antes de editar (pesa mucho). Cuando el original achicado queda
 // guardado, ese se borra; si achicarlo falla, se conserva.
-function keepOriginal(clip, rawId = null, origId = null) {
-  const name = videoName('original');
+// keep: lo grabado que se está reemplazando, si viene de antes (un "sin terminar" que se edita después): el original
+// conserva su fecha y su evento, así en la galería sigue con los videos de su fiesta y no salta al día de hoy.
+function keepOriginal(clip, rawId = null, origId = null, keep = null) {
+  const name = keep && keep.name ? String(keep.name).replace(/^sin_editar/, 'original') : videoName('original');
+  const note = keep ? (keep.event !== undefined ? { event: keep.event, label: keep.label || '' } : {}) : eventNote();
   const job = (async () => {
     try {
       if (await lowSpace()) { if (rawId) await db.del('videos', rawId); return; } // (queda poco lugar: primero los videos editados)
       const orig = await compressClip(clip.blob, { mbps: state.settings.output.originalMbps, res: state.settings.output.res });
-      await db.put('videos', { id: origId || db.uid(), created: Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds });
+      await db.put('videos', { id: origId || db.uid(), created: (keep && keep.created) || Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds, ...note });
       if (rawId) await db.del('videos', rawId);
     } catch (e) { console.warn('No se pudo guardar el original', e); }
   })();
@@ -1512,6 +1522,52 @@ let galleryVids = [];
 let selecting = false;
 let galKind = 'edited'; // qué se ve: los editados o los que quedaron sin editar
 let editedFrom = new Set(); // los "sin editar" que ya tienen su video editado (hecho desde acá, y no mudo)
+// La galería va separada por evento, del más nuevo al más viejo. Empieza un grupo nuevo cuando cambia el evento (su
+// nombre o el texto que llevaban los videos) o cuando pasaron más de 2 horas sin grabar. No se corta por el día: una
+// fiesta que pasa la medianoche es un solo grupo. Adentro, los videos van separados por hora.
+// Los videos de antes de esta versión no tienen anotado el evento: se saca del nombre del archivo.
+const GAP_MS = 2 * 3600e3;
+const DIAS = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+const p2 = (n) => String(n).padStart(2, '0');
+const hhmm = (t) => { const d = new Date(t); return p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+const dayText = (t) => { const d = new Date(t), h = new Date(); return (d.toDateString() === h.toDateString() ? 'hoy ' : DIAS[d.getDay()] + ' ') + p2(d.getDate()) + '/' + p2(d.getMonth() + 1); };
+const evSlug = (name) => String(name || '').replace(/[^\w\-áéíóúñ ]/gi, '').trim().replace(/\s+/g, '_').slice(0, 30); // (igual que en el nombre del archivo)
+function videoEvent(v) {
+  let ev = v.event;
+  if (ev === undefined) { const m = /^(?:360|original|sin_editar)_(.*)_\d{8}_\d{6}$/.exec(v.name || ''); ev = m ? m[1].replace(/_/g, ' ') : ''; }
+  const label = v.label || '';
+  const low = (x) => x.toLowerCase().replace(/[^a-z0-9áéíóúñ]/gi, '');
+  const own = ev && evSlug(ev) !== evSlug(DEFAULTS.eventName) && !low(label).includes(low(ev)) && !low(ev).includes(low(label) || '¬');
+  return { key: evSlug(ev).toLowerCase() + '|' + label.toLowerCase(), title: label ? (own ? label + ' · ' + ev : label) : ev || 'Sin nombre' };
+}
+function groupVideos(vids) { // (vienen del más nuevo al más viejo)
+  const groups = [];
+  let g = null;
+  for (const v of vids) {
+    const e = videoEvent(v);
+    if (!g || g.key !== e.key || g.from - v.created > GAP_MS) { g = { key: e.key, title: e.title, vids: [], to: v.created, from: v.created }; groups.push(g); }
+    g.vids.push(v); g.from = v.created;
+  }
+  for (const x of groups) x.id = x.vids[x.vids.length - 1].id; // (el más viejo del grupo: no cambia cuando se suman videos)
+  return groups;
+}
+const galOpen = new Map();   // grupos abiertos o cerrados a mano (si no, solo el más nuevo está abierto)
+let galSets = new Map();     // qué videos tiene cada grupo y cada hora (para "Elegir estos")
+let visibleIds = new Set();  // los videos que se ven (los de los grupos abiertos)
+const isPending = (v) => (galKind === 'original' ? !editedFrom.has(v.id) : !sharedIds.has(v.id));
+// "Elegir estos": marca los de un grupo o de una hora (los que faltan editar o compartir; si no falta ninguno, todos).
+// Si ya estaban todos marcados, los saca.
+function pickSet(key) {
+  const ids = galSets.get(key) || [];
+  if (!ids.length || batches.length) return;
+  if (ids.every((id) => selected.has(id))) ids.forEach((id) => selected.delete(id));
+  else {
+    const vids = galleryVids.filter((v) => ids.includes(v.id)), pend = vids.filter(isPending);
+    (pend.length ? pend : vids).forEach((v) => selected.add(v.id));
+  }
+  if (ids.some((id) => !visibleIds.has(id))) { galOpen.set(key.split('#')[0], true); renderGallery(); } // (si estaba cerrado, se abre para ver qué se eligió)
+  else updateSelBar();
+}
 const selected = new Set();
 // Videos ya compartidos (se recuerda aunque la app se cierre): así se sabe cuáles faltan subir.
 const SHARED_KEY = 'booth360.shared.v1';
@@ -1530,7 +1586,14 @@ function makeBatches(vids) {
   return out;
 }
 function updateSelBar() {
-  const pending = galleryVids.filter((v) => !sharedIds.has(v.id));
+  const shown = galleryVids.filter((v) => visibleIds.has(v.id));
+  const pending = shown.filter(isPending);
+  $('galleryList').classList.toggle('selecting', selecting);
+  document.querySelectorAll('#galleryList .gpick').forEach((b) => {
+    const ids = galSets.get(b.dataset.set) || [];
+    const all = ids.length > 0 && ids.every((id) => selected.has(id));
+    b.textContent = all ? '✓ Elegidos' : 'Elegir estos'; b.classList.toggle('on', all);
+  });
   $('galSelBar').classList.toggle('hidden', !selecting);
   $('btnGalSelect').classList.toggle('hidden', selecting || !galleryVids.length);
   const inBatches = batches.length > 0;
@@ -1544,7 +1607,7 @@ function updateSelBar() {
   $('btnGalEdit').textContent = selected.size ? (selected.size === 1 ? '✨ Editar 1 video' : '✨ Editar ' + selected.size + ' videos') + ' con lo del evento' : '✨ Editar los elegidos';
   $('btnGalShare').classList.toggle('primary', !canEdit); $('btnGalShare').classList.toggle('tall', !canEdit); $('btnGalShare').classList.toggle('small', canEdit);
   $('btnGalAll').classList.toggle('hidden', inBatches);
-  $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < galleryVids.length ? 'Los que faltan' : 'Todos';
+  $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < shown.length ? 'Los que faltan' : shown.length < galleryVids.length ? 'Todos los que se ven' : 'Todos';
   document.querySelectorAll('#galleryList .gitem').forEach((el) => {
     el.classList.toggle('sel', selecting && selected.has(el.dataset.id));
     el.classList.toggle('shared', sharedIds.has(el.dataset.id));
@@ -1554,8 +1617,9 @@ function setSelecting(on) { selecting = on; selected.clear(); batches = []; batc
 function selectAllOrNone() {
   if (selected.size) { selected.clear(); updateSelBar(); return; }
   // (en "Sin editar": los que todavía no se editaron desde acá; en "Editados": los que faltan compartir)
-  const pending = galKind === 'original' ? galleryVids.filter((v) => !editedFrom.has(v.id)) : galleryVids.filter((v) => !sharedIds.has(v.id));
-  (pending.length ? pending : galleryVids).forEach((v) => selected.add(v.id));
+  // Solo de los grupos abiertos: no se elige nada que no se esté viendo.
+  const shown = galleryVids.filter((v) => visibleIds.has(v.id)), pending = shown.filter(isPending);
+  (pending.length ? pending : shown).forEach((v) => selected.add(v.id));
   updateSelBar();
 }
 // Editar varios de "Sin editar" de una sola vez, uno atrás del otro, con todo lo que tenga puesto el evento (texto,
@@ -1593,8 +1657,8 @@ async function editSelected() {
       if (music && !res.audio) { stop = 'el video ' + tag + ' salió sin música (' + (res.audioError || 'la canción falló') + ') con “' + music.name + '”. Ese no se guardó'; break; }
       // (lo grabado sin achicar pasa a ser un original achicado, con otro número: el editado apunta a ese)
       const srcId = raw ? db.uid() : v.id;
-      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'edited', cloud: null, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), from: srcId });
-      if (raw) await keepOriginal(clip, raw.id, srcId);
+      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'edited', cloud: null, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), from: srcId });
+      if (raw) await keepOriginal(clip, raw.id, srcId, raw);
       done++;
     }
   } catch (e) {
@@ -1655,7 +1719,7 @@ async function editVideo(src) {
     busy(false);
   }
   $('resultVideo').pause();
-  await processClip(clip, 'edit', { rawId: raw ? raw.id : null, srcId: src.rec ? src.rec.id : null });
+  await processClip(clip, 'edit', { rawId: raw ? raw.id : null, rawRec: raw, srcId: src.rec ? src.rec.id : null });
 }
 function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
@@ -1680,10 +1744,48 @@ async function renderGallery() {
   for (const [k, name] of [['edited', 'Editados (' + nEd + ')'], ['original', 'Sin editar (' + nOrig + ')']]) { const b = document.createElement('button'); b.className = 'chip' + (galKind === k ? ' on' : ''); b.textContent = name; b.onclick = () => { if (galKind === k) return; galKind = k; setSelecting(false); renderGallery(); }; kb.appendChild(b); }
   $('galHelp').classList.toggle('hidden', !vids.length);
   if (!vids.length) { list.innerHTML = '<p class="muted">Todavía no hay videos guardados. Los que grabes aparecen acá.</p>'; setSelecting(false); return; }
-  for (const v of vids) {
+  const groups = groupVideos(vids);
+  galSets = new Map(); visibleIds = new Set();
+  const cuantos = (n) => (n === 1 ? '1 video' : n + ' videos');
+  groups.forEach((g, gi) => {
+    const open = galOpen.has(g.id) ? galOpen.get(g.id) : gi === 0;
+    const ids = g.vids.map((v) => v.id);
+    galSets.set(g.id, ids);
+    const head = document.createElement('div'); head.className = 'ghead' + (open ? '' : ' closed'); head.dataset.g = g.id;
+    head.innerHTML = '<button class="gtoggle"><b></b><small></small></button><button class="btn small gpick"></button>';
+    head.querySelector('b').textContent = (open ? '▾ ' : '▸ ') + g.title;
+    head.querySelector('small').textContent = dayText(g.from) + ' · ' + (hhmm(g.from) === hhmm(g.to) ? hhmm(g.from) : hhmm(g.from) + ' a ' + hhmm(g.to)) + ' · ' + cuantos(ids.length);
+    head.querySelector('.gtoggle').onclick = () => {
+      if (open && selecting && !batches.length) ids.forEach((id) => selected.delete(id)); // (lo que se cierra deja de estar elegido)
+      galOpen.set(g.id, !open); renderGallery();
+    };
+    head.querySelector('.gpick').dataset.set = g.id;
+    head.querySelector('.gpick').onclick = () => pickSet(g.id);
+    list.appendChild(head);
+    if (!open) return;
+    const hourOf = (v) => { const d = new Date(v.created); return d.toDateString() + ' ' + d.getHours(); };
+    const hours = new Set(g.vids.map(hourOf)).size;
+    let hour = null;
+    for (const v of g.vids) {
+      visibleIds.add(v.id);
+      if (hours > 1 && hourOf(v) !== hour) { // separador de hora (solo si el grupo tiene más de una)
+        hour = hourOf(v);
+        const hid = g.id + '#' + hour, hv = g.vids.filter((x) => hourOf(x) === hour);
+        galSets.set(hid, hv.map((x) => x.id));
+        const sub = document.createElement('div'); sub.className = 'ghour';
+        sub.innerHTML = '<span></span><button class="btn small gpick"></button>';
+        sub.querySelector('span').textContent = new Date(v.created).getHours() + ' hs · ' + cuantos(hv.length);
+        sub.querySelector('.gpick').dataset.set = hid;
+        sub.querySelector('.gpick').onclick = () => pickSet(hid);
+        list.appendChild(sub);
+      }
+      addTile(v);
+    }
+  });
+  function addTile(v) {
     const el = document.createElement('button'); el.className = 'gitem';
-    const d = new Date(v.created); const p2 = (n) => String(n).padStart(2, '0');
-    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
+    const d = new Date(v.created);
+    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);

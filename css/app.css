@@ -172,6 +172,16 @@ details.card h3 { margin: 22px 0 4px; padding-top: 16px; border-top: 1px solid v
 /* ---------- galería ---------- */
 .ggrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
 .ggrid > p { grid-column: 1 / -1; }
+.ghead { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 10px 12px; border-radius: 14px; background: var(--sec); border: 1px solid var(--line); }
+.ghead:first-child { margin-top: 0; }
+.ghead .gtoggle { flex: 1; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.ghead .gtoggle b { display: block; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ghead .gtoggle small { display: block; margin-top: 2px; color: var(--muted); font-size: 13.5px; font-weight: 700; }
+.ghead.closed { opacity: .85; }
+.ghour { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; margin: 4px 4px -2px; color: var(--info); font-size: 14.5px; font-weight: 800; }
+.gpick { flex: none; }
+.gpick.on { border-color: var(--sel); color: var(--sel); }
+.ggrid:not(.selecting) .gpick { display: none; }
 .gitem { position: relative; padding: 0; border: 4px solid var(--line); border-radius: 16px; overflow: hidden; background: #000; aspect-ratio: 9 / 16; cursor: pointer; transition: transform .12s; }
 .gitem.sel { border-color: var(--sel); }
 .gitem.sel::after { content: '✓'; position: absolute; top: 6px; right: 6px; width: 30px; height: 30px; border-radius: 50%; background: var(--sel); color: var(--ink); font-weight: 900; line-height: 30px; text-align: center; }

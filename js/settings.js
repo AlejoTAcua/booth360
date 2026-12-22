@@ -14,6 +14,8 @@ export const PRESETS = [
   { id: 'normal',   name: 'Normal',                 segments: [{ speed: 1, dir: 'fwd', from: 0, to: 100 }], reverse: false },
   { id: 'rapidolento', name: 'Todo rápido, después todo lento',      segments: [{ speed: 1.75, dir: 'fwd', from: 0, to: 100 }, { speed: 0.5, dir: 'fwd', from: 0, to: 100 }], reverse: false },
   { id: 'boomerang', name: 'Boomerang',             segments: [{ speed: 1, dir: 'fwd', from: 0, to: 100 }], reverse: true },
+  // Boomerang con velocidades: la grabación ENTERA hacia adelante (normal, lento, rápido) y después lo mismo hacia atrás.
+  { id: 'boomvel',  name: 'Boomerang con lento y rápido', segments: [{ speed: 1, dir: 'fwd', from: 0, to: 35 }, { speed: 0.5, dir: 'fwd', from: 35, to: 65 }, { speed: 2, dir: 'fwd', from: 65, to: 100 }], reverse: true },
   { id: 'lento',    name: 'Cámara lenta',           segments: [{ speed: 0.5, dir: 'fwd', from: 0, to: 100 }], reverse: false },
   { id: 'epico',    name: 'Épico (rápido, lento, reverso)', segments: [{ speed: 2, dir: 'fwd', from: 0, to: 100 }, { speed: 0.5, dir: 'fwd', from: 0, to: 100 }, { speed: 2, dir: 'rev', from: 0, to: 100 }], reverse: false },
   { id: 'pausa', name: 'Rápido, pausa y lento', segments: [{ speed: 2, dir: 'fwd', from: 0, to: 60, hold: 1 }, { speed: 0.5, dir: 'fwd', from: 60, to: 100 }], reverse: false },
@@ -100,6 +102,8 @@ export function normalize(s) {
   s.endCard.seconds = 2;
   s.endCard.enabled = !!(s.endCard.enabled && s.endCard.imageId);
   const o = s.overlay;
+  // Un texto que quedó casi en el medio (puesto a ojo, antes de que hubiera imán) queda justo en el medio.
+  if (typeof o.x === 'number' && Math.abs(o.x - 0.5) < 0.03) o.x = 0.5;
   const none = o.mode === 'none';
   const textOn = !none && (o.textOn ?? o.mode === 'text');
   const imageOn = !none && (o.imageOn ?? o.mode === 'image');
@@ -136,6 +140,14 @@ export function replaceSettings(s) {
 
 // Expande la línea de tiempo a una lista de pasadas sobre el clip.
 // Cada pasada: { speed, dir, from, to } con from/to como fracción 0..1 del clip.
+// "Una sola pasada": las partes van una atrás de la otra, hacia adelante, y entre todas usan la grabación entera, sin
+// saltear ni repetir nada. Así se ve todo lo grabado (y con ida y vuelta, todo otra vez hacia atrás).
+export function isOnePass(segments) {
+  if (!Array.isArray(segments) || !segments.length) return false;
+  let at = 0;
+  for (const s of segments) { if (s.dir === 'rev' || +s.from !== at || !(+s.to > at)) return false; at = +s.to; }
+  return at === 100;
+}
 export function expandTimeline(timeline) {
   const base = timeline.segments.map(s => ({
     speed: +s.speed || 1, dir: s.dir === 'rev' ? 'rev' : 'fwd',

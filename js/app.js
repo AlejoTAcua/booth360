@@ -1,5 +1,5 @@
 import { db } from './db.js';
-import { BETA, setBeta, loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize } from './settings.js';
+import { BETA, setBeta, loadSettings, saveSettings, replaceSettings, DEFAULTS, PRESETS, SPEEDS, FONTS, LOOKS, expandTimeline, finalDuration, outputSize, isOnePass } from './settings.js';
 import { support, openCamera, closeCamera, cameraSettings, recordClip } from './capture.js';
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
@@ -359,7 +359,7 @@ async function processClip(clip, from, opts = {}) {
         savedId = db.uid();
         // (con el puente de Drive puesto, el video se sube solo y el resultado muestra su QR)
         var cloud = BETA && driveReady(s.output) ? { name: shareName(videoName('360')), event: s.profileName || s.eventName || 'Evento', done: false } : null;
-        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration });
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), from: opts.srcId || null });
       } catch (e) {
         console.warn(e);
         savedId = null;
@@ -386,6 +386,17 @@ async function processClip(clip, from, opts = {}) {
   } finally { state.abort = null; if (!recording) keepAwake(false); }
 }
 
+// Lo que se anota en cada video editado sobre su música: qué canción era y si de verdad quedó en el video. Así, si un
+// evento sale mudo, la galería dice cuáles y por qué (audio: true = con música, false = la canción falló, null = no
+// había ninguna canción prendida).
+function audioNote(music, res) {
+  return { music: music ? music.name : '', audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '' };
+}
+function audioLabel(v) {
+  if (v.kind !== 'edited' || v.audio === undefined) return '';
+  if (v.audio === true) return '🎵 ' + v.music;
+  return '🔇 sin música: ' + (v.audio === null ? 'no había ninguna canción prendida' : v.audioError || 'la canción falló');
+}
 function videoName(prefix) {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
@@ -397,13 +408,13 @@ async function lowSpace() { const u = await db.usage().catch(() => null); return
 // El video sin editar se guarda siempre, achicado, mientras se mira el resultado (no hace esperar a nadie).
 // rawId: lo grabado tal cual, que se guardó antes de editar (pesa mucho). Cuando el original achicado queda
 // guardado, ese se borra; si achicarlo falla, se conserva.
-function keepOriginal(clip, rawId = null) {
+function keepOriginal(clip, rawId = null, origId = null) {
   const name = videoName('original');
   const job = (async () => {
     try {
       if (await lowSpace()) { if (rawId) await db.del('videos', rawId); return; } // (queda poco lugar: primero los videos editados)
       const orig = await compressClip(clip.blob, { mbps: state.settings.output.originalMbps, res: state.settings.output.res });
-      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds });
+      await db.put('videos', { id: origId || db.uid(), created: Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds });
       if (rawId) await db.del('videos', rawId);
     } catch (e) { console.warn('No se pudo guardar el original', e); }
   })();
@@ -1017,6 +1028,10 @@ function drawOverlayPreview() {
         ctx.save(); ctx.setLineDash([8, 6]); ctx.lineWidth = 2.5; ctx.strokeStyle = '#2dd4bf';
         ctx.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12); ctx.restore();
       }
+      if (ovGuide) { // (línea guía del imán: está justo en el medio)
+        const ctx = c.getContext('2d');
+        ctx.save(); ctx.fillStyle = '#ff3d7f'; ctx.fillRect(c.width / 2 - 1.5, 0, 3, c.height); ctx.restore();
+      }
     } while (ovAgain);
     ovDrawing = null;
   })();
@@ -1054,8 +1069,14 @@ function addSticker(st) {
   selectOverlayItem(o.stickers[o.stickers.length - 1].id);
   drawOverlayPreview();
 }
+// Imán al centro, igual que en el armado de marcos de la fotocabina: al arrastrar algo cerca del medio (12 px de la
+// pantalla) queda justo en el medio y se ve una línea guía. Para dejarlo apenas corrido, se arrastra un poco más.
+let ovGuide = false;
+const SNAP_PX = 12;
 function bindOverlayDrag() {
   const c = $('ovPreview');
+  $('ovCenter').onclick = () => { state.settings.overlay.x = 0.5; save(); drawOverlayPreview(); toast('Texto centrado'); };
+  $('ovSelCenter').onclick = () => { const st = ovSel && ovSel !== 'text' ? stickerById(ovSel) : null; if (!st) return; st.x = 0.5; save(); drawOverlayPreview(); };
   const pts = new Map();
   let drag = null, pinch = null;
   const pos = (ev) => { const r = c.getBoundingClientRect(); return { x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height }; };
@@ -1069,7 +1090,9 @@ function bindOverlayDrag() {
     const hit = [...ovBoxes].reverse().find((b) => p.x * W >= b.x - pad && p.x * W <= b.x + b.w + pad && p.y * H >= b.y - pad && p.y * H <= b.y + b.h + pad);
     selectOverlayItem(hit ? hit.id : null);
     const it = hit && item(hit.id);
-    drag = it ? { id: hit.id, dx: (it.x ?? 0.5) - p.x, dy: (it.y ?? 0.5) - p.y } : null;
+    // (el texto puede estar dibujado más adentro de donde está guardado, si hizo tope en un costado: se parte de donde se ve)
+    const ix = hit && hit.cx != null ? hit.cx / W : it ? it.x ?? 0.5 : 0.5;
+    drag = it ? { id: hit.id, dx: ix - p.x, dy: (it.y ?? 0.5) - p.y } : null;
     drawOverlayPreview();
   });
   c.addEventListener('pointermove', (ev) => {
@@ -1082,11 +1105,14 @@ function bindOverlayDrag() {
       drawOverlayPreview();
     } else if (drag) {
       const it = item(drag.id); if (!it) return;
-      it.x = Math.max(0, Math.min(1, p.x + drag.dx)); it.y = Math.max(0, Math.min(1, p.y + drag.dy));
+      let nx = Math.max(0, Math.min(1, p.x + drag.dx));
+      ovGuide = Math.abs(nx - 0.5) <= SNAP_PX / Math.max(1, c.getBoundingClientRect().width);
+      if (ovGuide) nx = 0.5;
+      it.x = nx; it.y = Math.max(0, Math.min(1, p.y + drag.dy));
       drawOverlayPreview();
     }
   });
-  const end = (ev) => { pts.delete(ev.pointerId); pinch = null; if (!pts.size) { if (drag) save(); drag = null; } };
+  const end = (ev) => { pts.delete(ev.pointerId); pinch = null; if (!pts.size) { if (drag) save(); drag = null; if (ovGuide) { ovGuide = false; drawOverlayPreview(); } } };
   c.addEventListener('pointerup', end);
   c.addEventListener('pointercancel', end);
 }
@@ -1098,7 +1124,7 @@ function renderPresets() {
   const box = $('presetChips'); box.innerHTML = '';
   for (const p of PRESETS) {
     const b = document.createElement('button'); b.className = 'chip' + (tl.preset === p.id ? ' on' : ''); b.textContent = p.name;
-    b.onclick = () => { tl.preset = p.id; tl.segments = p.segments.map(s => ({ ...s })); tl.reverse = p.reverse; save(); renderPresets(); renderSegments(); };
+    b.onclick = () => { tl.preset = p.id; tl.segments = p.segments.map(s => ({ ...s })); tl.reverse = p.reverse; tl.free = false; save(); renderPresets(); renderSegments(); };
     box.appendChild(b);
   }
   // "A mi medida": abre el armado por partes (cuánto va rápido, cuánto lento, qué parte de la grabación usa cada una).
@@ -1118,9 +1144,56 @@ function renderPresets() {
   $('tlReverse').checked = !!tl.reverse;
 }
 function markCustom() { const tl = state.settings.timeline; tl.preset = 'custom'; tl.custom = { segments: tl.segments.map((x) => ({ ...x })), reverse: !!tl.reverse }; renderPresets(); }
+// Armado "de una sola pasada": se ve la grabación entera. Cada parte sigue donde terminó la anterior; se elige su
+// velocidad y dónde termina, y nunca queda un pedazo sin usar ni repetido. Con "Ida y vuelta" es un boomerang con
+// cámara lenta y rápida: todo hacia adelante y después lo mismo hacia atrás.
+const round5 = (v) => Math.round(v / 5) * 5;
+function renderOnePass(box, segs) {
+  const cs = state.settings.capture.seconds;
+  const upds = [];
+  segs.forEach((seg, i) => {
+    const last = i === segs.length - 1;
+    const el = document.createElement('div'); el.className = 'segment';
+    el.innerHTML = '<div class="hdr"><b>Parte ' + (i + 1) + '</b><div><button class="btn small danger del" title="Quitar">🗑</button></div></div>' +
+      '<div class="lblrow">Velocidad (1x = normal)</div><div class="chips speeds"></div>' +
+      '<div class="holdrow"><span class="small muted">Pausa al terminar esta parte:</span><div class="chips holds"></div></div>' +
+      '<div class="lblrow">Usa <b class="lbl"></b></div>' +
+      (last ? '' : '<div class="range"><span>Termina en</span><input type="range" class="to" min="5" max="95" step="5" value="' + seg.to + '"></div>');
+    box.appendChild(el);
+    const sp = el.querySelector('.speeds');
+    for (const v of SPEEDS) { const b = document.createElement('button'); b.className = 'chip' + (+seg.speed === v ? ' on' : ''); b.textContent = v + 'x'; b.onclick = () => { seg.speed = v; markCustom(); save(); renderSegments(); }; sp.appendChild(b); }
+    const hb = el.querySelector('.holds');
+    for (const [v, name] of [[0, 'No'], [0.5, '½ s'], [1, '1 s'], [2, '2 s']]) { const b = document.createElement('button'); b.className = 'chip' + ((+seg.hold || 0) === v ? ' on' : ''); b.textContent = name; b.onclick = () => { seg.hold = v; markCustom(); save(); renderSegments(); }; hb.appendChild(b); }
+    const lbl = el.querySelector('.lbl');
+    upds.push(() => { lbl.textContent = 'del segundo ' + (cs * seg.from / 100).toFixed(1).replace('.', ',') + ' al ' + (cs * seg.to / 100).toFixed(1).replace('.', ',') + ' de lo grabado → ' + fmtSec(cs * (seg.to - seg.from) / 100 / (+seg.speed || 1)) + ' de video'; });
+    if (!last) el.querySelector('.to').oninput = (e) => {
+      const next = segs[i + 1];
+      const v = Math.max(seg.from + 5, Math.min(next.to - 5, +e.target.value));
+      seg.to = v; next.from = v; e.target.value = v;
+      upds.forEach((u) => u()); markCustom(); save(); updateTlInfo();
+    };
+    el.querySelector('.del').onclick = () => {
+      if (segs.length <= 1) return toast('Tiene que quedar al menos una parte');
+      if (i > 0) segs[i - 1].to = seg.to; else segs[1].from = 0; // (la de al lado ocupa su lugar: no queda nada sin usar)
+      segs.splice(i, 1); markCustom(); save(); renderSegments();
+    };
+  });
+  upds.forEach((u) => u());
+}
+// Cuánto de la grabación aparece en el video (0 a 100), para avisar en el modo libre si queda algo afuera.
+function coverage(segs) {
+  const seen = new Array(100).fill(false);
+  for (const s of segs) for (let k = Math.max(0, Math.min(+s.from, +s.to)); k < Math.min(100, Math.max(+s.from, +s.to)); k++) seen[k] = true;
+  return seen.filter(Boolean).length;
+}
 function renderSegments() {
   const box = $('segments'); box.innerHTML = '';
-  const segs = state.settings.timeline.segments;
+  const tl = state.settings.timeline;
+  const segs = tl.segments;
+  const one = isOnePass(segs) && !tl.free;
+  $('btnAddSegment').textContent = one ? '＋ Partir en una parte más' : '＋ Agregar otra parte';
+  $('btnTlFree').textContent = one ? 'Modo libre: elegir a mano qué pedazo de la grabación usa cada parte' : '↩ Volver a una sola pasada (se ve toda la grabación)';
+  if (one) { renderOnePass(box, segs); updateTlInfo(); return; }
   segs.forEach((seg, i) => {
     const el = document.createElement('div'); el.className = 'segment';
     el.innerHTML = '<div class="hdr"><b>Parte ' + (i + 1) + '</b><div><button class="btn small up" title="Subir">↑</button><button class="btn small danger del" title="Quitar">🗑</button></div></div>' +
@@ -1150,6 +1223,11 @@ function renderSegments() {
 // La barra de colores: cómo queda el video final, parte por parte (el ancho es lo que dura cada una).
 function updateTlInfo() {
   const s = state.settings; const d = finalDuration(s.timeline, s.capture.seconds);
+  // (qué se ve de la grabación: entera en una sola pasada; en el modo libre se avisa si queda algo afuera)
+  const one = isOnePass(s.timeline.segments) && !s.timeline.free, cov = coverage(s.timeline.segments);
+  $('tlNote').textContent = one ? 'Se ve la grabación entera, de principio a fin: cada parte sigue donde terminó la anterior. Elegí la velocidad de cada una y dónde termina.'
+    : cov < 100 ? '⚠ Así como está, un ' + (100 - cov) + ' % de la grabación no aparece en el video (puede justo ser la parte donde la persona mira a la cámara).' : 'Modo libre: cada parte usa el pedazo de la grabación que elijas.';
+  $('tlNote').classList.toggle('warnText', !one && cov < 100);
   $('tlInfo').textContent = 'Graba ' + s.capture.seconds + ' s → el video final dura ' + fmtSec(d) + (d > 30 ? ' (largo: tarda más en editarse; lo ideal es 15 a 25 s)' : '');
   const bar = $('tlBar'); bar.innerHTML = '';
   for (const p of expandTimeline(s.timeline)) {
@@ -1174,7 +1252,26 @@ function bindSettings() {
   const s = state.settings;
   $('tlReverse').onchange = (e) => { s.timeline.reverse = e.target.checked; markCustom(); save(); updateTlInfo(); };
   // (la parte nueva sigue desde donde terminó la anterior: así se arma "rápido, lento, rápido" de una pasada)
-  $('btnAddSegment').onclick = () => { const segs = s.timeline.segments, last = segs[segs.length - 1]; const from = last && +last.to < 100 ? +last.to : 0; segs.push({ speed: 1, dir: 'fwd', from, to: 100 }); markCustom(); save(); renderSegments(); };
+  $('btnAddSegment').onclick = () => {
+    const segs = s.timeline.segments;
+    if (isOnePass(segs) && !s.timeline.free) { // (una sola pasada: la parte más larga se parte en dos)
+      let k = 0; segs.forEach((x, i) => { if (x.to - x.from > segs[k].to - segs[k].from) k = i; });
+      const a = segs[k], mid = round5((a.from + a.to) / 2);
+      if (mid <= a.from || mid >= a.to) return toast('No entran más partes');
+      segs.splice(k + 1, 0, { speed: 1, dir: 'fwd', from: mid, to: a.to }); a.to = mid;
+    } else { const last = segs[segs.length - 1]; const from = last && +last.to < 100 ? +last.to : 0; segs.push({ speed: 1, dir: 'fwd', from, to: 100 }); }
+    markCustom(); save(); renderSegments();
+  };
+  $('btnTlFree').onclick = () => {
+    const tl = s.timeline;
+    if (isOnePass(tl.segments) && !tl.free) tl.free = true;
+    else { // vuelve a una sola pasada: mismas partes y velocidades, repartidas en toda la grabación
+      const n = Math.min(tl.segments.length, 10);
+      tl.segments = tl.segments.slice(0, n).map((x, i) => ({ speed: x.speed, dir: 'fwd', from: round5(i * 100 / n), to: i === n - 1 ? 100 : round5((i + 1) * 100 / n), ...(x.hold ? { hold: x.hold } : {}) }));
+      tl.free = false;
+    }
+    markCustom(); save(); renderSegments();
+  };
 
   $('tlRamp').checked = s.timeline.ramp !== false; $('tlRamp').onchange = (e) => { s.timeline.ramp = e.target.checked; save(); };
   $('fxPunch').checked = !!s.effects.punch; $('fxPunch').onchange = (e) => { s.effects.punch = e.target.checked; save(); };
@@ -1414,6 +1511,7 @@ let galleryUrls = [];
 let galleryVids = [];
 let selecting = false;
 let galKind = 'edited'; // qué se ve: los editados o los que quedaron sin editar
+let editedFrom = new Set(); // los "sin editar" que ya tienen su video editado (hecho desde acá, y no mudo)
 const selected = new Set();
 // Videos ya compartidos (se recuerda aunque la app se cierre): así se sabe cuáles faltan subir.
 const SHARED_KEY = 'booth360.shared.v1';
@@ -1439,6 +1537,12 @@ function updateSelBar() {
   $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length} videos)`
     : selected.size ? (selected.size === 1 ? 'Compartir 1 video' : `Compartir ${selected.size} videos`) : 'Tocá los videos que quieras';
   $('btnGalShare').disabled = !inBatches && !selected.size;
+  const canEdit = galKind === 'original' && !inBatches;
+  $('btnGalSelect').textContent = galKind === 'original' ? 'Elegir varios (para editarlos o compartirlos)' : 'Compartir varios';
+  $('btnGalEdit').classList.toggle('hidden', !canEdit);
+  $('btnGalEdit').disabled = !selected.size;
+  $('btnGalEdit').textContent = selected.size ? (selected.size === 1 ? '✨ Editar 1 video' : '✨ Editar ' + selected.size + ' videos') + ' con lo del evento' : '✨ Editar los elegidos';
+  $('btnGalShare').classList.toggle('primary', !canEdit); $('btnGalShare').classList.toggle('tall', !canEdit); $('btnGalShare').classList.toggle('small', canEdit);
   $('btnGalAll').classList.toggle('hidden', inBatches);
   $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < galleryVids.length ? 'Los que faltan' : 'Todos';
   document.querySelectorAll('#galleryList .gitem').forEach((el) => {
@@ -1449,9 +1553,65 @@ function updateSelBar() {
 function setSelecting(on) { selecting = on; selected.clear(); batches = []; batchAt = 0; updateSelBar(); }
 function selectAllOrNone() {
   if (selected.size) { selected.clear(); updateSelBar(); return; }
-  const pending = galleryVids.filter((v) => !sharedIds.has(v.id));
+  // (en "Sin editar": los que todavía no se editaron desde acá; en "Editados": los que faltan compartir)
+  const pending = galKind === 'original' ? galleryVids.filter((v) => !editedFrom.has(v.id)) : galleryVids.filter((v) => !sharedIds.has(v.id));
   (pending.length ? pending : galleryVids).forEach((v) => selected.add(v.id));
   updateSelBar();
+}
+// Editar varios de "Sin editar" de una sola vez, uno atrás del otro, con todo lo que tenga puesto el evento (texto,
+// marco, velocidades y música). No borra ni reemplaza nada: cada uno queda como un video editado nuevo y el original
+// sigue donde está. Si uno sale sin su música, se frena ahí y dice por qué, para no terminar con otra tanda muda. Los
+// que ya se editaron así se saltean: si se corta por la mitad, se vuelve a tocar y sigue con los que faltan.
+async function editSelected() {
+  let vids = galleryVids.filter((v) => selected.has(v.id)).sort((a, b) => a.created - b.created);
+  if (!vids.length) return;
+  const fresh = vids.filter((v) => !editedFrom.has(v.id));
+  const skipped = fresh.length ? vids.length - fresh.length : 0;
+  if (!fresh.length) { if (!confirm((vids.length === 1 ? 'Ese video ya está editado' : 'Esos ' + vids.length + ' videos ya están editados') + '. ¿Hacerlos de nuevo?')) return; }
+  else vids = fresh;
+  const s = state.settings;
+  if (!state.tracks.some((t) => t.enabled !== false) && !confirm('No hay ninguna canción prendida en Preparar evento → Música: los videos van a salir SIN música.\n\n¿Editarlos igual?')) return;
+  const canvas = $('renderCanvas');
+  canvas.classList.remove('hidden'); $('cam').classList.add('hidden'); $('btnShutter').disabled = true;
+  show('screen-record');
+  keepAwake(true);
+  const ctrl = new AbortController(); state.abort = ctrl;
+  const n = vids.length;
+  let done = 0, stop = '';
+  try {
+    const assets = await getOverlayAssets(), endCard = await getEndCard();
+    for (let i = 0; i < n && !stop; i++) {
+      const v = vids[i], tag = (i + 1) + ' de ' + n;
+      if (await lowSpace()) { stop = 'queda poco lugar en el teléfono. Compartí y borrá videos viejos (por ejemplo los que salieron sin música) y tocá de nuevo: sigue con los que faltan'; break; }
+      busy('Preparando el video ' + tag + '…', i / n, true);
+      const raw = v.kind === 'raw' && v.fps ? v : null;
+      const clip = raw ? { blob: raw.blob, fps: raw.fps, seconds: raw.duration, width: raw.width, height: raw.height, frames: raw.frames }
+        : await normalizeClip(v.blob, { fps: s.capture.fps, res: s.capture.res, maxSeconds: 60 });
+      if (ctrl.signal.aborted) throw Object.assign(new Error('cancelado'), { name: 'AbortError' });
+      const music = await pickMusic();
+      const res = await renderVideo({ clip, settings: s, overlayImage: assets, endCard, music, canvas, signal: ctrl.signal, onProgress: (p) => busy('Editando el video ' + tag + '… ' + Math.round(p * 100) + '%', (i + p) / n, true) });
+      if (music && !res.audio) { stop = 'el video ' + tag + ' salió sin música (' + (res.audioError || 'la canción falló') + ') con “' + music.name + '”. Ese no se guardó'; break; }
+      // (lo grabado sin achicar pasa a ser un original achicado, con otro número: el editado apunta a ese)
+      const srcId = raw ? db.uid() : v.id;
+      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'edited', cloud: null, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), from: srcId });
+      if (raw) await keepOriginal(clip, raw.id, srcId);
+      done++;
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') stop = 'la cancelaste';
+    else { console.error(e); stop = e && e.name === 'QuotaExceededError' ? 'no hay más lugar en el teléfono' : 'hubo un error (' + ((e && e.message) || e) + ')'; }
+  } finally {
+    state.abort = null; busy(false); keepAwake(false);
+    canvas.classList.add('hidden'); $('cam').classList.remove('hidden'); $('btnShutter').disabled = false;
+  }
+  setSelecting(false);
+  if (done) galKind = 'edited';
+  await renderGallery();
+  show('screen-gallery');
+  const hechos = done === 1 ? 'Se editó 1 video' : 'Se editaron ' + done + ' videos';
+  const guardados = (done === 1 ? '1 video quedó guardado' : done + ' videos quedaron guardados') + ' en Galería → Editados';
+  alert(stop ? 'La edición se frenó: ' + stop + '.\n\n' + (done ? 'Hasta ahí, ' + guardados + ' (de ' + n + ').' : 'No se editó ninguno.')
+    : 'Listo: ' + guardados + '. Los originales siguen en Sin editar.' + (skipped ? ' (' + skipped + ' ya estaban editados y se saltearon.)' : ''));
 }
 // Comparte los elegidos: en el iPhone se elige Drive o "Guardar en Archivos". Si son muchos, van en tandas.
 async function shareSelected() {
@@ -1495,7 +1655,7 @@ async function editVideo(src) {
     busy(false);
   }
   $('resultVideo').pause();
-  await processClip(clip, 'edit', { rawId: raw ? raw.id : null });
+  await processClip(clip, 'edit', { rawId: raw ? raw.id : null, srcId: src.rec ? src.rec.id : null });
 }
 function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
@@ -1503,6 +1663,7 @@ async function renderGallery() {
   const list = $('galleryList'); list.innerHTML = '';
   const all = (await db.all('videos')).sort((a, b) => b.created - a.created);
   const nOrig = all.filter((v) => v.kind !== 'edited').length, nEd = all.length - nOrig;
+  editedFrom = new Set(all.filter((v) => v.kind === 'edited' && v.from && v.audio !== false).map((v) => v.from));
   if (galKind === 'original' && !nOrig) galKind = 'edited';
   const vids = all.filter((v) => (v.kind !== 'edited') === (galKind === 'original'));
   galleryVids = vids;
@@ -1522,7 +1683,7 @@ async function renderGallery() {
   for (const v of vids) {
     const el = document.createElement('button'); el.className = 'gitem';
     const d = new Date(v.created); const p2 = (n) => String(n).padStart(2, '0');
-    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
+    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getDate())}/${p2(d.getMonth() + 1)} ${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);
@@ -1534,7 +1695,7 @@ async function renderGallery() {
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
       state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v; state.viewing.cloud = v.cloud || null; showQr();
       $('btnEditThis').classList.toggle('hidden', v.kind === 'edited');
-      $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}`;
+      $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}${audioLabel(v) ? ' · ' + audioLabel(v) : ''}`;
     };
   }
   updateSelBar();
@@ -1699,6 +1860,7 @@ async function init() {
   $('btnGalDone').onclick = () => setSelecting(false);
   $('btnGalAll').onclick = selectAllOrNone;
   $('btnGalShare').onclick = shareSelected;
+  $('btnGalEdit').onclick = editSelected;
   $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); batches = []; releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
   const workBusy = () => recording || !!state.abort;
   // La ✕ de la cámara: si está en la cuenta regresiva o grabando, cancela esa grabación (no se guarda nada).

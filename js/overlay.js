@@ -66,18 +66,34 @@ export function drawOverlay(ctx, W, H, overlay, assets) {
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const px = Math.round((overlay.size || 100) * H / 1280);
-  ctx.font = overlayFont(overlay, H);
-  const x = (overlay.x ?? 0.5) * W;
-  let y = (overlay.y ?? 0.85) * H;
+  let px = Math.round((overlay.size || 100) * H / 1280);
   const lines = text.split('\n');
+  // Cuánto ocupa de verdad el texto a cada lado de su centro. Se mide la tinta y no el casillero de las letras: en las
+  // cursivas la primera y la última letra se salen de su casillero (por eso se cortaban la C de un nombre o la V de XV).
+  const reach = () => {
+    ctx.font = `${px}px "${overlay.font || 'system-ui'}", "Great Vibes", cursive`;
+    let l = px / 2, r = px / 2;
+    for (const line of lines) {
+      const m = ctx.measureText(line);
+      l = Math.max(l, m.actualBoundingBoxLeft ?? m.width / 2, m.width / 2);
+      r = Math.max(r, m.actualBoundingBoxRight ?? m.width / 2, m.width / 2);
+    }
+    const extra = (overlay.stroke ? px * 0.04 : 0) + (overlay.shadow ? px * 0.08 : 0); // el borde y la sombra también ocupan
+    return [l + extra, r + extra];
+  };
+  // Tope a los costados: el texto no pasa de un margen del 3 %. Si con ese tamaño no entra a lo ancho, se achica lo
+  // justo para que entre (no hay ningún lugar donde ponerlo sin que se corte); si entra, solo se corre hacia adentro.
+  const margin = W * 0.03, room = W - 2 * margin;
+  let [left, right] = reach();
+  for (let k = 0; k < 3 && left + right > room && px > 8; k++) { px = Math.max(8, Math.floor(px * room / (left + right))); [left, right] = reach(); }
+  let x = (overlay.x ?? 0.5) * W;
+  x = left + right > room ? margin + left + (room - left - right) / 2 : Math.min(Math.max(x, margin + left), W - margin - right);
+  let y = (overlay.y ?? 0.85) * H;
   const lineH = px * 1.1;
   const totalH = lines.length * lineH + (emoji ? px * 0.9 : 0);
   // Zona segura: el bloque entero queda entre el 5 % de arriba y el 91 % (abajo, WhatsApp, Reels y TikTok tapan).
   y = Math.min(Math.max(y, H * 0.05 + totalH / 2), H * 0.91 - totalH / 2);
-  let maxW = px;
-  for (const line of lines) maxW = Math.max(maxW, ctx.measureText(line).width);
-  boxes.push({ type: 'text', id: 'text', x: x - maxW / 2, y: y - totalH / 2, w: maxW, h: totalH });
+  boxes.push({ type: 'text', id: 'text', x: x - left, y: y - totalH / 2, w: left + right, h: totalH, cx: x });
   let cy = y - totalH / 2 + (emoji ? px * 0.45 : 0);
   if (emoji) {
     ctx.save();

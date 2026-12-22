@@ -43,11 +43,18 @@ export async function decodeMusicWindow(blob, start, need) {
         const parts = [];
         while (p && p.timestamp < to) { parts.push(p.data); p = await sink.getNextPacket(p); }
         const decoded = await decodeAudio(new Blob(parts, { type: 'audio/mpeg' }));
-        if (decoded.duration >= to - t0 - 1) return { decoded, start: Math.max(0, start - t0), windowed: true };
+        // (si el tramo salió vacío o mudo, no se confía en él: se usa la canción entera)
+        if (decoded.duration >= to - t0 - 1 && !isSilent(decoded)) return { decoded, start: Math.max(0, start - t0), windowed: true };
       }
     }
   } catch (e) { console.warn('Tramo de la canción (se usa la canción entera):', e); }
   return { decoded: await decodeAudio(blob), start, windowed: false };
+}
+
+function isSilent(buf) {
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i += 97) if (Math.abs(d[i]) > 0.002) return false;
+  return true;
 }
 
 // Picos para dibujar la forma de onda.

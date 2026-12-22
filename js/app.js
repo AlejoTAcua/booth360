@@ -390,11 +390,11 @@ async function processClip(clip, from, opts = {}) {
 // evento sale mudo, la galería dice cuáles y por qué (audio: true = con música, false = la canción falló, null = no
 // había ninguna canción prendida).
 function audioNote(music, res) {
-  return { music: music ? music.name : '', audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '' };
+  return { music: music ? music.name : '', audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '', audioPath: (music && res.audioPath) || '' };
 }
 function audioLabel(v) {
   if (v.kind !== 'edited' || v.audio === undefined) return '';
-  if (v.audio === true) return '🎵 ' + v.music;
+  if (v.audio === true) return '🎵 ' + v.music + (v.audioPath ? ' (' + v.audioPath + ')' : '');
   return '🔇 sin música: ' + (v.audio === null ? 'no había ninguna canción prendida' : v.audioError || 'la canción falló');
 }
 function videoName(prefix) {

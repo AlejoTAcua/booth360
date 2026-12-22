@@ -8,7 +8,7 @@ import { expandTimeline, outputSize, BETA } from './settings.js';
 import { Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, hasOverlay } from './overlay.js';
 import { pickVideoCodec } from './capture.js';
-import { buildMusicBuffer, fitStart, decodeAudio, decodeMusicWindow, encodeAacInto, preparePassthrough, aacSupported } from './audio.js';
+import { buildMusicBuffer, fitStart, decodeAudio, decodeMusicWindow, encodeAacInto, preparePassthrough, aacSupported, isSilent } from './audio.js';
 import { detectBeats } from './beats.js';
 
 export class FrameSource {
@@ -272,13 +272,20 @@ export async function renderVideo(opts) {
 
   // Audio
   let audioJob = null, audioOk = false, audioError = '';
+  let audioPath = ''; // por qué camino entró la música (queda anotado en el video, para saber qué pasó si sale mudo)
   if (music && music.blob) {
     try {
       // AAC a 48 kHz; si el iPhone no lo permite, a 44,1 kHz (antes se perdían los fundidos en ese caso).
       const rate = (await aacSupported(48000, 2)) ? 48000 : (await aacSupported(44100, 2)) ? 44100 : 0;
       if (rate) {
         const decoded = await loadMusic();
-        const buf = await buildMusicBuffer(decoded, { start: musicStart, duration, fadeIn: settings.music.fadeIn, fadeOut: settings.music.fadeOut, sampleRate: rate });
+        const mix = (d, st) => buildMusicBuffer(d, { start: st, duration, fadeIn: settings.music.fadeIn, fadeOut: settings.music.fadeOut, sampleRate: rate });
+        let buf = await mix(decoded, musicStart);
+        // Un video "con música" que en realidad lleva silencio es peor que uno que avisa: si lo armado quedó mudo, se
+        // prueba con la canción entera (por si falló el tramo) y, si sigue mudo, se dice.
+        if (isSilent(buf) && musicWindowed) { decodedMusic = await decodeAudio(music.blob); musicStart = +music.start || 0; musicWindowed = false; buf = await mix(decodedMusic, musicStart); }
+        if (isSilent(buf)) throw new Error('la música quedó en silencio al prepararla');
+        audioPath = 'AAC ' + (rate === 48000 ? '48' : '44,1') + ' kHz, ' + (musicWindowed ? 'tramo' : 'canción entera');
         const asrc = new EncodedAudioPacketSource('aac');
         output.addAudioTrack(asrc);
         audioJob = () => encodeAacInto(asrc, buf);
@@ -288,6 +295,7 @@ export async function renderVideo(opts) {
           const asrc = new EncodedAudioPacketSource(pt.codec);
           output.addAudioTrack(asrc);
           audioJob = () => pt.run(asrc);
+          audioPath = 'copia directa ' + String(pt.codec).toUpperCase() + ' (este teléfono no codifica AAC)';
         } else audioError = 'este teléfono no puede pasar esa canción al video';
       }
     } catch (e) {
@@ -393,7 +401,7 @@ export async function renderVideo(opts) {
     if (!finished) { try { await output.cancel(); } catch (e) { /* */ } }
   }
   const buf = output.target.buffer;
-  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
+  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioPath, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
 }
 
 function checkConversion(conv) {

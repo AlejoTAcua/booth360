@@ -51,7 +51,9 @@ export async function decodeMusicWindow(blob, start, need) {
   return { decoded: await decodeAudio(blob), start, windowed: false };
 }
 
-function isSilent(buf) {
+// ¿Está en silencio? (se mira una muestra cada tanto de todos los canales)
+export function isSilent(buf) {
+  for (let c = 1; c < buf.numberOfChannels; c++) { const x = buf.getChannelData(c); for (let i = 0; i < x.length; i += 97) if (Math.abs(x[i]) > 0.002) return false; }
   const d = buf.getChannelData(0);
   for (let i = 0; i < d.length; i += 97) if (Math.abs(d[i]) > 0.002) return false;
   return true;

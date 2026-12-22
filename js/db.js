@@ -47,12 +47,19 @@ function tx(store, mode, fn, retry = true) {
 }
 
 export const db = {
+  // Cuántas veces se escribió en cada lugar desde que se abrió la app. Quien tiene una lista en memoria (la galería)
+  // sabe con esto si sigue al día, sin volver a leer todo del teléfono.
+  rev: { assets: 0, videos: 0 },
   uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); },
-  put(store, obj) { return tx(store, 'readwrite', s => s.put(obj)); },
+  put(store, obj) { return tx(store, 'readwrite', s => s.put(obj)).finally(() => { db.rev[store]++; }); },
   get(store, id) { return tx(store, 'readonly', s => s.get(id)); },
-  del(store, id) { return tx(store, 'readwrite', s => s.delete(id)); },
+  del(store, id) { return tx(store, 'readwrite', s => s.delete(id)).finally(() => { db.rev[store]++; }); },
   all(store) { return tx(store, 'readonly', s => s.getAll()); },
-  async byKind(kind) { return (await this.all('assets')).filter(a => a.kind === kind); },
+  // (por el índice: así, para traer las miniaturas, no se leen también todas las canciones)
+  byKind(kind) {
+    return tx('assets', 'readonly', s => (s.indexNames.contains('kind') ? s.index('kind').getAll(kind) : s.getAll()))
+      .then(list => (list || []).filter(a => a.kind === kind));
+  },
   async usage() {
     if (navigator.storage && navigator.storage.estimate) {
       try { return await navigator.storage.estimate(); } catch (e) { /* ignore */ }

@@ -12,6 +12,8 @@ import { FRAMES, drawFrame } from './frames.js';
 import { drawQr } from './qr.js';
 import { driveReady, shareLink, shareName, drivePing, driveUpload } from './drive.js';
 
+const APP_VERSION = 24; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
+
 const $ = (id) => document.getElementById(id);
 const state = {
   settings: loadSettings(),
@@ -110,6 +112,7 @@ function checkSupport() {
   if (!window.isSecureContext) problems.push('La app debe abrirse por HTTPS para poder usar la cámara.');
   if (problems.length) { w.innerHTML = problems.map(p => `• ${p}`).join('<br>'); w.classList.remove('hidden'); } else w.classList.add('hidden');
   $('deviceInfo').innerHTML = `
+    <div id="appVersion">Versión de la app: <b>${APP_VERSION}</b></div>
     <div>WebCodecs video: ${support.webcodecs ? '✅' : '❌'}</div>
     <div>Codificador de audio AAC: ${support.audioEncoder ? '✅' : '⚠️ no (se copia el audio original)'}</div>
     <div>Compartir archivos: ${support.share ? '✅' : '❌ (se descarga el archivo)'}</div>
@@ -429,6 +432,7 @@ function eventNote() {
 // entero cuando se le agrega. Las que quedan de videos borrados se limpian al abrir la galería.
 function saveThumb(vid, blob) {
   if (!vid || !blob) return Promise.resolve();
+  if (thumbUrls.has(vid)) { URL.revokeObjectURL(thumbUrls.get(vid)); thumbUrls.delete(vid); }
   galThumbs.set(vid, blob);
   return db.put('assets', { id: 'thumb:' + vid, kind: 'thumb', vid, blob, created: Date.now() }).catch(() => {});
 }
@@ -1564,27 +1568,77 @@ let galleryVids = [];
 let selecting = false;
 let galKind = 'edited'; // qué se ve: los editados o los que quedaron sin editar
 let editedFrom = new Set(); // los "sin editar" que ya tienen su video editado (hecho desde acá, y no mudo)
-let galThumbs = new Map();  // la miniatura (foto chica) de cada video, por su id
-let thumbRun = 0;
-// A los videos que todavía no tienen miniatura (los de antes de esta versión) se les hace de a uno, empezando por los
-// que se ven arriba, y queda guardada: la próxima vez aparece al instante. Mientras tanto el cuadrito muestra la hora.
-async function fillThumbs(list) {
-  const run = ++thumbRun;
-  for (const { v, el } of list) {
-    if (run !== thumbRun) return;
-    while (working() || state.origJob) { await wait(500); if (run !== thumbRun) return; } // (nunca mientras se graba, se edita o se guarda un original)
-    let blob = null;
-    try { blob = await videoThumb(v.blob); } catch (e) { console.warn('miniatura', e); }
-    if (blob) await saveThumb(v.id, blob);
-    if (run !== thumbRun || !el.isConnected) continue;
-    el.classList.remove('wait');
-    if (blob) { const u = URL.createObjectURL(blob); galleryUrls.push(u); el.querySelector('img.th').src = u; }
-    else { // (si no se pudo sacar la foto, se muestra el video como antes)
-      const u = URL.createObjectURL(v.blob); galleryUrls.push(u);
-      const vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.preload = 'metadata'; vid.src = u + '#t=0.1';
-      el.querySelector('img.th').replaceWith(vid);
+const galThumbs = new Map(); // la miniatura (foto chica) de cada video, por su id
+const thumbUrls = new Map(); // la dirección de cada miniatura que ya se mostró: se arma una vez y se vuelve a usar
+// Lo último que se leyó del teléfono para la galería (los videos y cuánto lugar queda). Leer es lo lento: se hace al
+// entrar y cuando cambió algún video (db.rev), no cada vez que se cambia de pestaña o se abre un evento.
+// Si la app estuvo en segundo plano (galStale), a la vuelta se lee todo de nuevo, como antes: el iPhone puede haber
+// soltado lo que la app tenía abierto, y no conviene seguir usando videos y fotos pedidos hace rato.
+let galData = null, galLoad = null, galRun = 0, galStale = false;
+function thumbUrl(id) {
+  let u = thumbUrls.get(id);
+  if (!u) { u = URL.createObjectURL(galThumbs.get(id)); thumbUrls.set(id, u); }
+  return u;
+}
+// A los videos que todavía no tienen miniatura (los de antes de la versión 22) se les hace de a uno, empezando por los
+// que se están viendo, y queda guardada: la próxima vez aparece al instante. Mientras tanto el cuadrito muestra la hora.
+// La cola sigue aunque se cambie de pestaña o se abra otro evento (antes arrancaba de nuevo cada vez, y yendo y
+// viniendo no terminaba nunca): lo que se está mirando pasa adelante y lo demás se termina por atrás.
+let thumbQueue = [];         // los videos que esperan su foto
+let thumbNow = null;         // el que se está haciendo
+let thumbBusy = false;
+const thumbFail = new Map(); // a los que no se les pudo sacar (hasta que se cierre la app), con el motivo
+function wantThumbs(vids) {
+  const ids = new Set(vids.map((v) => v.id));
+  thumbQueue = [...vids.filter((v) => !thumbNow || v.id !== thumbNow.id), ...thumbQueue.filter((v) => !ids.has(v.id))];
+  galInfo();
+  thumbWorker();
+}
+async function thumbWorker() {
+  if (thumbBusy) return;
+  thumbBusy = true;
+  try {
+    while (thumbQueue.length) {
+      if (working() || state.origJob) { await wait(500); continue; } // (nunca mientras se graba, se edita o se guarda un original)
+      const v = thumbNow = thumbQueue.shift();
+      if (!galThumbs.has(v.id)) {
+        let blob = null, why = '';
+        try { blob = await videoThumb(v.blob); if (!blob) why = 'el video no tiene imagen'; } catch (e) { console.warn('miniatura', e); why = String((e && e.message) || e).slice(0, 70); }
+        if (blob) await saveThumb(v.id, blob); else thumbFail.set(v.id, why || 'no se pudo');
+      }
+      thumbNow = null;
+      const el = [...document.querySelectorAll('#galleryList .gitem')].find((x) => x.dataset.id === v.id);
+      if (el) tilePicture(el, v); // (si su cuadrito está en pantalla, ya se le pone)
+      galInfo();
     }
+  } finally { thumbBusy = false; thumbNow = null; galInfo(); }
+}
+// Le pone la foto al cuadrito de un video. Devuelve false si todavía no tiene (va a la cola).
+function tilePicture(el, v) {
+  const img = el.querySelector('img.th');
+  if (!img) return true;
+  if (galThumbs.has(v.id)) { img.src = thumbUrl(v.id); el.classList.remove('wait'); return true; }
+  if (thumbFail.has(v.id)) { // (no se le pudo sacar la foto: se muestra el video, como antes)
+    const u = URL.createObjectURL(v.blob); galleryUrls.push(u);
+    const vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.preload = 'metadata'; vid.src = u + '#t=0.1';
+    img.replaceWith(vid); el.classList.remove('wait');
+    return true;
   }
+  el.classList.add('wait');
+  return false;
+}
+// La línea de arriba de la galería: cuántos videos hay, si queda poco lugar y cómo van las fotos de vista previa (así
+// en el teléfono se ve si se están armando o si a alguno no se le pudo, y por qué).
+function galInfo() {
+  if (!galData) return;
+  const info = $('storageInfo');
+  const nEd = galData.all.filter((v) => v.kind === 'edited').length;
+  const left = thumbQueue.length + (thumbNow ? 1 : 0);
+  const fails = [...thumbFail].filter(([id]) => galData.ids.has(id));
+  info.textContent = (nEd === 1 ? '1 video' : nEd + ' videos') + (galData.low ? ' · ⚠ queda poco lugar: compartí y borrá videos viejos' : '')
+    + (left ? ' · armando las fotos de vista previa: ' + (left === 1 ? 'falta 1' : 'faltan ' + left) : '')
+    + (fails.length ? ' · ⚠ a ' + (fails.length === 1 ? '1 video no se le' : fails.length + ' videos no se les') + ' pudo armar la foto (' + fails[0][1] + ')' : '');
+  info.classList.toggle('warnText', !!galData.low);
 }
 // La galería va separada por evento, del más nuevo al más viejo. Empieza un grupo nuevo cuando cambia el evento (su
 // nombre o el texto que llevaban los videos) o cuando pasaron más de 2 horas sin grabar. No se corta por el día: una
@@ -1788,28 +1842,60 @@ async function editVideo(src) {
   $('resultVideo').pause();
   await processClip(clip, 'edit', { rawId: raw ? raw.id : null, rawRec: raw, srcId: src.rec ? src.rec.id : null });
 }
-function releaseGallery() { thumbRun++; for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
+function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
+// Al salir de la galería se suelta lo que tenía en memoria, y la cola de fotos deja de trabajar.
+function closeGallery() {
+  galRun++; releaseGallery(); thumbQueue = [];
+  for (const u of thumbUrls.values()) URL.revokeObjectURL(u);
+  thumbUrls.clear();
+  galData = null; $('galleryList').innerHTML = '';
+}
+async function loadGallery() {
+  const stamp = db.rev.videos, had = new Set(galThumbs.keys());
+  const all = (await db.all('videos')).sort((a, b) => b.created - a.created);
+  // las miniaturas guardadas (y se borran las de videos que ya no están)
+  const have = new Set(all.map((v) => v.id)), saved = new Set();
+  for (const t of await db.byKind('thumb')) {
+    if (!have.has(t.vid)) { db.del('assets', t.id).catch(() => {}); continue; }
+    saved.add(t.vid);
+    if (!galThumbs.has(t.vid)) galThumbs.set(t.vid, t.blob);
+  }
+  // (de las que había en memoria se sacan las que ya no están guardadas; las que se sumaron mientras se leía, quedan)
+  for (const id of [...galThumbs.keys()]) if (!have.has(id) || (had.has(id) && !saved.has(id))) galThumbs.delete(id);
+  for (const [id, u] of [...thumbUrls]) if (!galThumbs.has(id)) { URL.revokeObjectURL(u); thumbUrls.delete(id); }
+  const byId = new Map(all.map((v) => [v.id, v]));
+  thumbQueue = thumbQueue.map((v) => byId.get(v.id)).filter(Boolean); // (los que siguen estando, recién leídos)
+  const u = await db.usage();
+  galData = { stamp, all, ids: have, usage: u, low: !!(u && u.quota && (u.usage || 0) / u.quota > 0.8) };
+}
+// Muestra la galería. Si no cambió ningún video desde la última lectura, solo vuelve a dibujar (al instante).
 async function renderGallery() {
+  const run = ++galRun;
+  if (galStale) { // (volvió de segundo plano: nada de lo que había en memoria se da por bueno)
+    galStale = false; galData = null; galThumbs.clear(); thumbFail.clear();
+    for (const u of thumbUrls.values()) URL.revokeObjectURL(u);
+    thumbUrls.clear();
+  }
+  for (let i = 0; i < 2 && (!galData || galData.stamp !== db.rev.videos); i++) { // (dos intentos, por si se guardó algo justo mientras leía)
+    if (!galLoad) { const p = loadGallery().finally(() => { if (galLoad === p) galLoad = null; }); galLoad = p; }
+    await galLoad;
+    if (run !== galRun) return; // (mientras leía se pidió otra cosa: dibuja el pedido más nuevo)
+  }
+  drawGallery();
+}
+function drawGallery() {
   releaseGallery();
   const list = $('galleryList'); list.innerHTML = '';
-  const all = (await db.all('videos')).sort((a, b) => b.created - a.created);
+  const all = galData.all, u = galData.usage;
   const nOrig = all.filter((v) => v.kind !== 'edited').length, nEd = all.length - nOrig;
   editedFrom = new Set(all.filter((v) => v.kind === 'edited' && v.from && v.audio !== false).map((v) => v.from));
-  // las miniaturas guardadas (y se borran las de videos que ya no están)
-  const have = new Set(all.map((v) => v.id));
-  galThumbs = new Map();
-  for (const t of await db.byKind('thumb')) { if (have.has(t.vid)) galThumbs.set(t.vid, t.blob); else db.del('assets', t.id).catch(() => {}); }
   const sinFoto = [];
   if (galKind === 'original' && !nOrig) galKind = 'edited';
   const vids = all.filter((v) => (v.kind !== 'edited') === (galKind === 'original'));
   galleryVids = vids;
   for (const id of [...selected]) if (!vids.some((v) => v.id === id)) selected.delete(id);
-  const u = await db.usage();
-  const low = u && u.quota && (u.usage || 0) / u.quota > 0.8;
-  const info = $('storageInfo');
-  info.textContent = (nEd === 1 ? '1 video' : nEd + ' videos') + (low ? ' · ⚠ queda poco lugar: compartí y borrá videos viejos' : '');
-  info.title = `${fmtBytes(all.reduce((a, v) => a + (v.size || 0), 0))}${u ? ` · espacio usado por la app ${fmtBytes(u.usage || 0)}` : ''}`;
-  info.classList.toggle('warnText', !!low);
+  galInfo();
+  $('storageInfo').title = `${fmtBytes(all.reduce((a, v) => a + (v.size || 0), 0))}${u ? ` · espacio usado por la app ${fmtBytes(u.usage || 0)}` : ''}`;
   const kb = $('galKindChips');
   kb.classList.toggle('hidden', !nOrig);
   kb.innerHTML = '';
@@ -1861,9 +1947,7 @@ async function renderGallery() {
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);
-    const th = galThumbs.get(v.id);
-    if (th) { const url = URL.createObjectURL(th); galleryUrls.push(url); el.querySelector('img.th').src = url; }
-    else { el.classList.add('wait'); sinFoto.push({ v, el }); }
+    if (!tilePicture(el, v)) sinFoto.push(v);
     el.onclick = () => {
       if (selecting) { if (batches.length) return; selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
@@ -1874,7 +1958,7 @@ async function renderGallery() {
     };
   }
   updateSelBar();
-  if (sinFoto.length) fillThumbs(sinFoto);
+  if (sinFoto.length) wantThumbs(sinFoto);
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -2037,7 +2121,7 @@ async function init() {
   $('btnGalAll').onclick = selectAllOrNone;
   $('btnGalShare').onclick = shareSelected;
   $('btnGalEdit').onclick = editSelected;
-  $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); batches = []; releaseGallery(); $('galleryList').innerHTML = ''; show('screen-home'); renderSummary(); };
+  $('btnGalleryBack').onclick = () => { selecting = false; selected.clear(); batches = []; closeGallery(); show('screen-home'); renderSummary(); };
   const workBusy = () => recording || !!state.abort;
   // La ✕ de la cámara: si está en la cuenta regresiva o grabando, cancela esa grabación (no se guarda nada).
   $('btnRecBack').onclick = () => {
@@ -2100,7 +2184,7 @@ async function init() {
   $('homeHint').classList.toggle('hidden', installed);
   bindIdle();
   renderPresets(); renderSegments(); bindSettings(); bindProfiles(); renderMusicList(); renderSummary(); checkSupport(); updateMotionUi();
-  document.addEventListener('visibilitychange', () => { if (document.hidden) stopTorch(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) { stopTorch(); galStale = true; } });
   window.__booth = state; // para depuración
 }
 

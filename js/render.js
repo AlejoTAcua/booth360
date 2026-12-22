@@ -106,6 +106,35 @@ export class FrameSource {
   }
 }
 
+// Miniaturas para la galería: una foto chica (JPEG) de cada video. La galería muestra esa foto en vez de cargar el
+// video entero solo para ver su primer cuadro (en el iPhone eso tardaba y los cuadritos quedaban negros un buen rato).
+const THUMB_W = 270, THUMB_H = 480;
+const toJpeg = (c) => new Promise((r) => { try { c.toBlob((b) => r(b || null), 'image/jpeg', 0.72); } catch (e) { r(null); } });
+function shrink(src, sw, sh) {
+  const c = document.createElement('canvas'); c.width = THUMB_W; c.height = THUMB_H;
+  drawCover(c.getContext('2d'), src, sw, sh, THUMB_W, THUMB_H);
+  return c;
+}
+// La miniatura de un video ya guardado (los de antes de esta versión, o uno traído del teléfono): se lee un solo cuadro,
+// de cuando ya pasó un tercio del video. Devuelve un JPEG o null si no se pudo.
+export async function videoThumb(blob) {
+  const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) return null;
+  const dur = await track.computeDuration();
+  // Se toma el cuadro clave más cercano (antes de ese momento): así se decodifica un solo cuadro y no todos los que hay
+  // desde el cuadro clave anterior (en un original achicado pueden ser más de cien: en el teléfono se notaba).
+  let t = Math.max(0, Math.min(dur * 0.3, dur - 0.3));
+  try { const kp = await new EncodedPacketSink(track).getKeyPacket(t); if (kp && kp.timestamp >= 0) t = kp.timestamp; } catch (e) { /* */ }
+  const sample = await new VideoSampleSink(track).getSample(t);
+  if (!sample) return null;
+  let vf = null;
+  try {
+    vf = sample.toVideoFrame();
+    return await toJpeg(shrink(vf, vf.displayWidth || vf.codedWidth, vf.displayHeight || vf.codedHeight));
+  } finally { try { vf && vf.close(); } catch (e) { /* */ } try { sample.close(); } catch (e) { /* */ } try { input.dispose && input.dispose(); } catch (e) { /* */ } }
+}
+
 function drawCover(ctx, img, iw, ih, W, H) {
   const s = Math.max(W / iw, H / ih);
   const sw = W / s, sh = H / s;
@@ -337,6 +366,10 @@ export async function renderVideo(opts) {
   const punchN = Math.round(0.4 * outFps), flashN = Math.round(0.16 * outFps);
   const punchAt = (k) => { let d = Infinity; for (const c of punch) if (k >= c && k - c < d) d = k - c; return d; };
   const reader = src.reader(KEEP);
+  // Las miniaturas salen del mismo armado, sin leer nada de más: una con todo (para el video editado) y otra limpia,
+  // sin texto ni efectos (para el original), del mismo momento: cuando va un tercio del video.
+  const thumbAt = Math.floor(plan.length * 0.3);
+  let thumbC = null, cleanC = null, thumbNow = false;
   const missing = []; // cuadros fuente que no se pudieron leer
   let lastOk = false;
   let finished = false;
@@ -360,6 +393,7 @@ export async function renderVideo(opts) {
         }
         if (zoom !== 1) ctx.restore();
         applyLook(ctx, W, H, settings.look, canvas);
+        if (!cleanC && k >= thumbAt) { cleanC = shrink(canvas, W, H); thumbNow = true; }
         if (pd < flashN) { ctx.save(); ctx.globalAlpha = 0.32 * (1 - pd / flashN) ** 2; ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, W, H); ctx.restore(); }
         lastOk = true;
       } else {
@@ -368,6 +402,7 @@ export async function renderVideo(opts) {
       }
       effect.render(ctx, W, H, dt);
       if (ovCanvas) ctx.drawImage(ovCanvas, 0, 0);
+      if (thumbNow) { thumbNow = false; thumbC = shrink(canvas, W, H); }
       await vsrc.add(k / outFps, dt);
       if (onProgress && (k % 3 === 0)) onProgress(k / (plan.length + endFrames), k / outFps);
       if (k % 10 === 0) await new Promise(r => setTimeout(r, 0)); // deja respirar a la interfaz
@@ -401,7 +436,8 @@ export async function renderVideo(opts) {
     if (!finished) { try { await output.cancel(); } catch (e) { /* */ } }
   }
   const buf = output.target.buffer;
-  return { blob: new Blob([buf], { type: 'video/mp4' }), duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioPath, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
+  const thumb = thumbC ? await toJpeg(thumbC) : null, thumbClean = cleanC ? await toJpeg(cleanC) : null;
+  return { blob: new Blob([buf], { type: 'video/mp4' }), thumb, thumbClean, duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioPath, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
 }
 
 function checkConversion(conv) {

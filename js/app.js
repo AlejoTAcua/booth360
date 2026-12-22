@@ -5,6 +5,7 @@ import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
 import { decodeAudio, waveformPeaks, audioContext } from './audio.js';
+import { videoThumb } from './render.js';
 import { openMusicIndex, fetchSong, savedMusicKey, saveMusicKey, normKey } from './musica.js';
 import { findHighlights } from './highlights.js';
 import { FRAMES, drawFrame } from './frames.js';
@@ -366,12 +367,13 @@ async function processClip(clip, from, opts = {}) {
         toast('No entra en la galería (poco espacio): el video igual se puede compartir. Borrá videos viejos en Galería.', 6000);
       }
     }
+    if (savedId) saveThumb(savedId, res.thumb);
     showResult(res, music); touch(); // (el tiempo para cerrarlo solo se cuenta desde que aparece el resultado)
     if (savedId) { state.viewing.id = savedId; state.viewing.kind = 'edited'; if (cloud) { state.viewing.cloud = cloud; showQr(); pumpUploads(); } }
     if (from === 'edit') { state.viewing.id = savedId; state.viewing.kind = 'edited'; $('resultInfo').textContent = savedId ? '✓ Editado y guardado en la Galería' : ''; }
     // (si la canción elegida no entró en el video, se avisa: antes salía mudo sin decir nada)
     if (music && !res.audio) $('resultInfo').textContent = '⚠ Este video salió sin música' + (res.audioError ? ': ' + res.audioError : '') + '. Probá con otra canción (MP3 o M4A).';
-    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, null, opts.rawRec || null);
+    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, null, opts.rawRec || null, res.thumbClean);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
     busy(false);
@@ -399,6 +401,13 @@ function eventNote() {
   const s = state.settings, o = s.overlay || {};
   return { event: s.eventName || '', label: o.textOn ? String(o.text || '').trim().replace(/\s*\n\s*/g, ' ').slice(0, 60) : '' };
 }
+// La miniatura de cada video va aparte (en "assets", con kind 'thumb'), para no tener que volver a escribir el video
+// entero cuando se le agrega. Las que quedan de videos borrados se limpian al abrir la galería.
+function saveThumb(vid, blob) {
+  if (!vid || !blob) return Promise.resolve();
+  galThumbs.set(vid, blob);
+  return db.put('assets', { id: 'thumb:' + vid, kind: 'thumb', vid, blob, created: Date.now() }).catch(() => {});
+}
 function audioLabel(v) {
   if (v.kind !== 'edited' || v.audio === undefined) return '';
   if (v.audio === true) return '🎵 ' + v.music + (v.audioPath ? ' (' + v.audioPath + ')' : '');
@@ -417,14 +426,16 @@ async function lowSpace() { const u = await db.usage().catch(() => null); return
 // guardado, ese se borra; si achicarlo falla, se conserva.
 // keep: lo grabado que se está reemplazando, si viene de antes (un "sin terminar" que se edita después): el original
 // conserva su fecha y su evento, así en la galería sigue con los videos de su fiesta y no salta al día de hoy.
-function keepOriginal(clip, rawId = null, origId = null, keep = null) {
+function keepOriginal(clip, rawId = null, origId = null, keep = null, thumb = null) {
   const name = keep && keep.name ? String(keep.name).replace(/^sin_editar/, 'original') : videoName('original');
   const note = keep ? (keep.event !== undefined ? { event: keep.event, label: keep.label || '' } : {}) : eventNote();
   const job = (async () => {
     try {
       if (await lowSpace()) { if (rawId) await db.del('videos', rawId); return; } // (queda poco lugar: primero los videos editados)
       const orig = await compressClip(clip.blob, { mbps: state.settings.output.originalMbps, res: state.settings.output.res });
-      await db.put('videos', { id: origId || db.uid(), created: (keep && keep.created) || Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds, ...note });
+      const oid = origId || db.uid();
+      await db.put('videos', { id: oid, created: (keep && keep.created) || Date.now(), kind: 'original', name, blob: orig, size: orig.size, duration: clip.seconds, ...note });
+      await saveThumb(oid, thumb);
       if (rawId) await db.del('videos', rawId);
     } catch (e) { console.warn('No se pudo guardar el original', e); }
   })();
@@ -1522,6 +1533,28 @@ let galleryVids = [];
 let selecting = false;
 let galKind = 'edited'; // qué se ve: los editados o los que quedaron sin editar
 let editedFrom = new Set(); // los "sin editar" que ya tienen su video editado (hecho desde acá, y no mudo)
+let galThumbs = new Map();  // la miniatura (foto chica) de cada video, por su id
+let thumbRun = 0;
+// A los videos que todavía no tienen miniatura (los de antes de esta versión) se les hace de a uno, empezando por los
+// que se ven arriba, y queda guardada: la próxima vez aparece al instante. Mientras tanto el cuadrito muestra la hora.
+async function fillThumbs(list) {
+  const run = ++thumbRun;
+  for (const { v, el } of list) {
+    if (run !== thumbRun) return;
+    while (working() || state.origJob) { await wait(500); if (run !== thumbRun) return; } // (nunca mientras se graba, se edita o se guarda un original)
+    let blob = null;
+    try { blob = await videoThumb(v.blob); } catch (e) { console.warn('miniatura', e); }
+    if (blob) await saveThumb(v.id, blob);
+    if (run !== thumbRun || !el.isConnected) continue;
+    el.classList.remove('wait');
+    if (blob) { const u = URL.createObjectURL(blob); galleryUrls.push(u); el.querySelector('img.th').src = u; }
+    else { // (si no se pudo sacar la foto, se muestra el video como antes)
+      const u = URL.createObjectURL(v.blob); galleryUrls.push(u);
+      const vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.preload = 'metadata'; vid.src = u + '#t=0.1';
+      el.querySelector('img.th').replaceWith(vid);
+    }
+  }
+}
 // La galería va separada por evento, del más nuevo al más viejo. Empieza un grupo nuevo cuando cambia el evento (su
 // nombre o el texto que llevaban los videos) o cuando pasaron más de 2 horas sin grabar. No se corta por el día: una
 // fiesta que pasa la medianoche es un solo grupo. Adentro, los videos van separados por hora.
@@ -1657,8 +1690,11 @@ async function editSelected() {
       if (music && !res.audio) { stop = 'el video ' + tag + ' salió sin música (' + (res.audioError || 'la canción falló') + ') con “' + music.name + '”. Ese no se guardó'; break; }
       // (lo grabado sin achicar pasa a ser un original achicado, con otro número: el editado apunta a ese)
       const srcId = raw ? db.uid() : v.id;
-      await db.put('videos', { id: db.uid(), created: Date.now(), kind: 'edited', cloud: null, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), from: srcId });
-      if (raw) await keepOriginal(clip, raw.id, srcId, raw);
+      const newId = db.uid();
+      await db.put('videos', { id: newId, created: Date.now(), kind: 'edited', cloud: null, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), from: srcId });
+      await saveThumb(newId, res.thumb);
+      if (raw) await keepOriginal(clip, raw.id, srcId, raw, res.thumbClean);
+      else if (!galThumbs.has(v.id)) await saveThumb(v.id, res.thumbClean); // (de paso, el original se queda con su miniatura)
       done++;
     }
   } catch (e) {
@@ -1721,13 +1757,18 @@ async function editVideo(src) {
   $('resultVideo').pause();
   await processClip(clip, 'edit', { rawId: raw ? raw.id : null, rawRec: raw, srcId: src.rec ? src.rec.id : null });
 }
-function releaseGallery() { for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
+function releaseGallery() { thumbRun++; for (const u of galleryUrls) URL.revokeObjectURL(u); galleryUrls = []; }
 async function renderGallery() {
   releaseGallery();
   const list = $('galleryList'); list.innerHTML = '';
   const all = (await db.all('videos')).sort((a, b) => b.created - a.created);
   const nOrig = all.filter((v) => v.kind !== 'edited').length, nEd = all.length - nOrig;
   editedFrom = new Set(all.filter((v) => v.kind === 'edited' && v.from && v.audio !== false).map((v) => v.from));
+  // las miniaturas guardadas (y se borran las de videos que ya no están)
+  const have = new Set(all.map((v) => v.id));
+  galThumbs = new Map();
+  for (const t of await db.byKind('thumb')) { if (have.has(t.vid)) galThumbs.set(t.vid, t.blob); else db.del('assets', t.id).catch(() => {}); }
+  const sinFoto = [];
   if (galKind === 'original' && !nOrig) galKind = 'edited';
   const vids = all.filter((v) => (v.kind !== 'edited') === (galKind === 'original'));
   galleryVids = vids;
@@ -1785,12 +1826,13 @@ async function renderGallery() {
   function addTile(v) {
     const el = document.createElement('button'); el.className = 'gitem';
     const d = new Date(v.created);
-    el.innerHTML = `<video muted playsinline preload="metadata"></video>${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
+    el.innerHTML = `<img class="th" alt="" decoding="async">${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);
-    const url = URL.createObjectURL(v.blob); galleryUrls.push(url);
-    el.querySelector('video').src = url + '#t=0.1'; // (el iPhone muestra la primera imagen solo si se le pide un momento del video)
+    const th = galThumbs.get(v.id);
+    if (th) { const url = URL.createObjectURL(th); galleryUrls.push(url); el.querySelector('img.th').src = url; }
+    else { el.classList.add('wait'); sinFoto.push({ v, el }); }
     el.onclick = () => {
       if (selecting) { if (batches.length) return; selected.has(v.id) ? selected.delete(v.id) : selected.add(v.id); updateSelBar(); return; }
       state.resultFrom = 'gallery';
@@ -1801,6 +1843,7 @@ async function renderGallery() {
     };
   }
   updateSelBar();
+  if (sinFoto.length) fillThumbs(sinFoto);
 }
 
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }

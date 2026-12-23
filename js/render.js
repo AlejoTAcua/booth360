@@ -8,7 +8,7 @@ import { expandTimeline, outputSize, BETA } from './settings.js';
 import { Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, hasOverlay } from './overlay.js';
 import { pickVideoCodec } from './capture.js';
-import { buildMusicBuffer, fitStart, decodeAudio, decodeMusicWindow, encodeAacInto, preparePassthrough, aacSupported, isSilent } from './audio.js';
+import { buildMusicBuffer, fitStart, decodeAudio, decodeMusicWindow, encodeAac, preparePassthrough, aacSupported, isSilent } from './audio.js';
 import { detectBeats } from './beats.js';
 
 export class FrameSource {
@@ -244,8 +244,11 @@ export function applyLook(ctx, W, H, look, canvas) {
 }
 
 /**
- * Renderiza. opts: { clip:{blob,fps}, settings, overlayImage, music:{blob,start}|null, canvas, onProgress, signal }
- * Devuelve { blob, duration, width, height }
+ * Renderiza. opts: { clip:{blob,fps}, settings, overlayImage, music:{blob,start,name,duration}|null, nextMusic, canvas, onProgress, signal }
+ * Devuelve { blob, duration, width, height, audio, audioError, audioPath, audioName, audioTries, ... }
+ * La música se prepara ENTERA antes de armar el video (leerla, mezclarla y pasarla a AAC). Si algo de eso falla, se
+ * pide otra opción con nextMusic(cancionQueFalló) —la misma canción vuelta a traer del teléfono, u otra— y se prueba de
+ * nuevo, hasta 3 veces en total. Lo que falló queda en audioTries, para dejarlo anotado en el video.
  */
 export async function renderVideo(opts) {
   const { clip, settings, overlayImage, music, canvas, onProgress, signal, endCard } = opts;
@@ -254,25 +257,47 @@ export async function renderVideo(opts) {
   const src = await FrameSource.open(clip.blob, clip.fps);
   // Al ritmo de la música: se decodifica la canción antes, se buscan los golpes y se ajustan los cambios de velocidad.
   let decodedMusic = null;
-  let musicStart = music ? +music.start || 0 : 0; // el punto elegido, medido dentro de lo decodificado
+  let cur = music && music.blob ? music : null; // la canción que se está intentando poner (puede cambiar si falla)
+  let musicStart = cur ? +cur.start || 0 : 0; // el punto elegido, medido dentro de lo decodificado
   let musicWindowed = false;
-  let beatInfo = null;
+  const tries = []; // [{ name, why }] lo que falló en cada intento
+  const failed = async (e, what) => {
+    console.warn('Música, intento ' + (tries.length + 1) + ' (' + what + '):', e);
+    const msg = e && e.message ? String(e.message).slice(0, 90) : '';
+    tries.push({ name: cur.name || '', what, why: what + (msg ? ' (' + msg + ')' : '') });
+    decodedMusic = null; musicWindowed = false;
+    let nx = null;
+    if (opts.nextMusic && tries.length < 3) { try { nx = await opts.nextMusic(cur); } catch (err) { console.warn(err); } }
+    cur = nx && nx.blob ? nx : null;
+    musicStart = cur ? +cur.start || 0 : 0;
+  };
+  let beatInfo = null, beatFor = '';
   let counts = null;
   const nominal = buildPlan(settings.timeline, src.fps, src.count, outFps).plan.length / outFps;
   const endSecs = endCard && endCard.image ? Math.max(0.5, +endCard.seconds || 2) : 0;
   // De una canción completa se decodifica solo el tramo que usa el video (una sola vez: sirve para el ritmo y para el audio).
+  const need = nominal + endSecs + 4;
   const loadMusic = async () => {
-    if (!decodedMusic) { const w = await decodeMusicWindow(music.blob, music.start || 0, nominal + endSecs + 4); decodedMusic = w.decoded; musicStart = w.start; musicWindowed = w.windowed; }
+    while (cur && !decodedMusic) {
+      try {
+        // (en un reintento con una canción larga no se vuelve a decodificar la canción entera: o sale el tramo, o falla)
+        const w = await decodeMusicWindow(cur.blob, cur.start || 0, need, { whole: !tries.length || !(cur.duration > need + 30) });
+        decodedMusic = w.decoded; musicStart = w.start; musicWindowed = w.windowed;
+      } catch (e) { await failed(e, 'no se pudo leer la canción'); }
+    }
     return decodedMusic;
   };
-  if (music && music.blob && settings.music && settings.music.beatSync !== false) {
+  // AAC a 48 kHz; si el iPhone no lo permite, a 44,1 kHz; y si no codifica AAC, se copia el audio de la canción tal cual.
+  const rate = cur ? ((await aacSupported(48000, 2)) ? 48000 : (await aacSupported(44100, 2)) ? 44100 : 0) : 0;
+  if (cur && settings.music && settings.music.beatSync !== false) {
     try {
-      await loadMusic();
+      if (rate) { if (!(await loadMusic())) throw new Error('sin canción'); }
+      else { const w = await decodeMusicWindow(cur.blob, cur.start || 0, need); decodedMusic = w.decoded; musicStart = w.start; musicWindowed = w.windowed; } // (sin AAC la música se copia tal cual: si no se puede decodificar para el ritmo, no se descarta)
       // (el mismo punto de inicio que va a usar el audio si la canción no alcanza desde el elegido)
       const found = detectBeats(decodedMusic, fitStart(musicStart, decodedMusic.duration, nominal + endSecs), nominal + 3);
       if (found && found.beats.length >= 2) {
         const r = snapToBeats(settings.timeline, src.fps, src.count, outFps, found.beats);
-        if (r.snapped) { counts = r.counts; beatInfo = { bpm: found.bpm, snapped: r.snapped, beats: found.beats }; }
+        if (r.snapped) { counts = r.counts; beatInfo = { bpm: found.bpm, snapped: r.snapped, beats: found.beats }; beatFor = (cur.name || '') + '@' + (+cur.start || 0); }
       }
     } catch (e) { console.warn('Ritmo de la canción:', e); }
   }
@@ -299,43 +324,48 @@ export async function renderVideo(opts) {
   });
   output.addVideoTrack(vsrc, { frameRate: outFps });
 
-  // Audio
+  // Audio: se deja listo antes de empezar el video. Cada vuelta es un intento completo con la canción `cur`.
   let audioJob = null, audioOk = false, audioError = '';
   let audioPath = ''; // por qué camino entró la música (queda anotado en el video, para saber qué pasó si sale mudo)
-  if (music && music.blob) {
+  let audioName = '';
+  while (cur && !audioJob) {
+    let what = 'no se pudo leer la canción';
     try {
-      // AAC a 48 kHz; si el iPhone no lo permite, a 44,1 kHz (antes se perdían los fundidos en ese caso).
-      const rate = (await aacSupported(48000, 2)) ? 48000 : (await aacSupported(44100, 2)) ? 44100 : 0;
       if (rate) {
         const decoded = await loadMusic();
+        if (!decoded) break; // (se acabaron las opciones mientras se leía)
         const mix = (d, st) => buildMusicBuffer(d, { start: st, duration, fadeIn: settings.music.fadeIn, fadeOut: settings.music.fadeOut, sampleRate: rate });
         let buf = await mix(decoded, musicStart);
         // Un video "con música" que en realidad lleva silencio es peor que uno que avisa: si lo armado quedó mudo, se
         // prueba con la canción entera (por si falló el tramo) y, si sigue mudo, se dice.
-        if (isSilent(buf) && musicWindowed) { decodedMusic = await decodeAudio(music.blob); musicStart = +music.start || 0; musicWindowed = false; buf = await mix(decodedMusic, musicStart); }
+        if (isSilent(buf) && musicWindowed && !tries.length) { decodedMusic = await decodeAudio(cur.blob); musicStart = +cur.start || 0; musicWindowed = false; buf = await mix(decodedMusic, musicStart); }
         if (isSilent(buf)) throw new Error('la música quedó en silencio al prepararla');
+        what = 'falló al pasar la canción al video';
+        const enc = await encodeAac(buf);
         audioPath = 'AAC ' + (rate === 48000 ? '48' : '44,1') + ' kHz, ' + (musicWindowed ? 'tramo' : 'canción entera');
-        const asrc = new EncodedAudioPacketSource('aac');
-        output.addAudioTrack(asrc);
-        audioJob = () => encodeAacInto(asrc, buf);
+        audioJob = { codec: 'aac', run: async (asrc) => { for (const p of enc.packets) await asrc.add(p, enc.meta); } };
       } else {
-        const pt = await preparePassthrough(music.blob, { start: music.start || 0, duration });
-        if (pt) {
-          const asrc = new EncodedAudioPacketSource(pt.codec);
-          output.addAudioTrack(asrc);
-          audioJob = () => pt.run(asrc);
-          audioPath = 'copia directa ' + String(pt.codec).toUpperCase() + ' (este teléfono no codifica AAC)';
-        } else audioError = 'este teléfono no puede pasar esa canción al video';
+        what = 'este teléfono no puede pasar esa canción al video';
+        const pt = await preparePassthrough(cur.blob, { start: cur.start || 0, duration });
+        if (!pt) throw new Error('');
+        audioPath = 'copia directa ' + String(pt.codec).toUpperCase() + ' (este teléfono no codifica AAC)';
+        audioJob = { codec: pt.codec, run: pt.run };
       }
-    } catch (e) {
-      console.warn('Audio no disponible, se renderiza sin música:', e);
-      audioJob = null; audioError = 'no se pudo leer la canción' + (e && e.message ? ' (' + e.message + ')' : '');
-    }
+      audioName = cur.name || '';
+    } catch (e) { audioJob = null; await failed(e, what); }
   }
+  // (si al final quedó otra canción, los cortes ya no están sobre SUS golpes: no se dice "al ritmo")
+  if (beatInfo && (!cur || beatFor !== (cur.name || '') + '@' + (+cur.start || 0))) beatInfo = null;
+  if (music && music.blob && !audioJob) {
+    // (lo que falló, para que el video lo diga: la primera falla, y si se probó de nuevo, cómo le fue)
+    audioError = tries.length ? tries[0].why + tries.slice(1).map((t, i) => '; ' + (t.name && t.name !== tries[0].name ? 'con “' + t.name + '”' : (i + 2) + 'º intento') + ': ' + (t.why === tries[0].why ? 'lo mismo' : t.what === tries[0].what ? 'tampoco' + t.why.slice(t.what.length) : t.why)).join('') : 'no se pudo poner la canción';
+  }
+  let asrc = null;
+  if (audioJob) { asrc = new EncodedAudioPacketSource(audioJob.codec); output.addAudioTrack(asrc); }
 
   await output.start();
   if (audioJob) {
-    try { await audioJob(); audioOk = true; } catch (e) { console.warn('Falló el audio:', e); audioError = 'falló al pasar la canción al video' + (e && e.message ? ' (' + e.message + ')' : ''); }
+    try { await audioJob.run(asrc); audioOk = true; } catch (e) { console.warn('Falló el audio:', e); audioError = 'falló al pasar la canción al video' + (e && e.message ? ' (' + e.message + ')' : ''); }
   }
 
   const effect = new Effect(settings.effects.type, { intensity: settings.effects.intensity, color: settings.effects.color, seed: 1234 });
@@ -436,8 +466,20 @@ export async function renderVideo(opts) {
     if (!finished) { try { await output.cancel(); } catch (e) { /* */ } }
   }
   const buf = output.target.buffer;
+  const blob = new Blob([buf], { type: 'video/mp4' });
+  // Control final: el archivo terminado tiene que traer de verdad su pista de música. Si algo falló sin avisar, el
+  // video queda anotado como "sin música" (y no como bueno), que es lo que después se ve en la galería.
+  if (audioOk) {
+    try {
+      const chk = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
+      const at = await chk.getPrimaryAudioTrack();
+      const secs = at ? await at.computeDuration() : 0;
+      try { chk.dispose && chk.dispose(); } catch (e) { /* */ }
+      if (!at || secs < Math.min(1, duration / 2) || (audioJob.codec === 'aac' && secs < duration * 0.5)) { audioOk = false; audioError = 'el video se armó sin la música completa (' + (at ? secs.toFixed(1) + ' de ' + duration.toFixed(1) + ' s' : 'sin pista de audio') + ')'; }
+    } catch (e) { console.warn('Control de la música del video:', e); }
+  }
   const thumb = thumbC ? await toJpeg(thumbC) : null, thumbClean = cleanC ? await toJpeg(cleanC) : null;
-  return { blob: new Blob([buf], { type: 'video/mp4' }), thumb, thumbClean, duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioPath, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
+  return { blob, thumb, thumbClean, duration, width: W, height: H, missing: missing.length, audio: audioOk, audioError, audioPath, audioName, audioTries: tries, audioWindowed: musicWindowed, beats: beatInfo, cuts: ends.slice(0, -1).map((f) => f / outFps), end: plan.length / outFps };
 }
 
 function checkConversion(conv) {

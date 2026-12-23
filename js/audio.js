@@ -27,7 +27,9 @@ export async function decodeAudio(blob) {
 // pocos MB. Sirve para los MP3 largos (sus cuadros se pueden separar sin recodificar nada). En cualquier otro caso, o
 // si algo falla, se decodifica la canción entera como siempre.
 // Devuelve { decoded, start, windowed }: `start` es el punto pedido, medido dentro de lo que se decodificó.
-export async function decodeMusicWindow(blob, start, need) {
+// Con whole: false, si el tramo no sale no se decodifica la canción entera: falla (para los reintentos con canciones
+// largas, que no tienen que sumarle otra carga grande al teléfono).
+export async function decodeMusicWindow(blob, start, need, { whole = true } = {}) {
   start = +start || 0;
   try {
     const input = new Input({ source: new BlobSource(blob), formats: ALL_FORMATS });
@@ -47,7 +49,8 @@ export async function decodeMusicWindow(blob, start, need) {
         if (decoded.duration >= to - t0 - 1 && !isSilent(decoded)) return { decoded, start: Math.max(0, start - t0), windowed: true };
       }
     }
-  } catch (e) { console.warn('Tramo de la canción (se usa la canción entera):', e); }
+  } catch (e) { if (!whole) throw e; console.warn('Tramo de la canción (se usa la canción entera):', e); }
+  if (!whole) throw new Error('no salió el tramo de la canción');
   return { decoded: await decodeAudio(blob), start, windowed: false };
 }
 
@@ -205,10 +208,10 @@ export async function aacSupported(sampleRate = 48000, numberOfChannels = 2) {
 }
 
 /**
- * Codifica un AudioBuffer a AAC y empuja los paquetes a `source` (EncodedAudioPacketSource('aac')).
- * Se llama después de output.start().
+ * Codifica un AudioBuffer a AAC y devuelve { packets, meta }, todo en memoria (son unos 16 KB por segundo). Así se sabe
+ * si la música quedó bien ANTES de armar el video, y si falla se puede probar de nuevo.
  */
-export async function encodeAacInto(source, buffer) {
+export async function encodeAac(buffer) {
   const sampleRate = buffer.sampleRate, numberOfChannels = buffer.numberOfChannels;
   const cfg = { codec: 'mp4a.40.2', sampleRate, numberOfChannels, bitrate: 128000 };
   const sup = await AudioEncoder.isConfigSupported(cfg);
@@ -250,7 +253,18 @@ export async function encodeAacInto(source, buffer) {
     try { if (enc.state !== 'closed') enc.close(); } catch (e) { /* */ }
   }
   if (firstErr) throw firstErr;
+  // Un codificador que termina "bien" pero no devuelve nada (o casi nada) dejaría un video mudo sin avisar. La vara
+  // es baja a propósito, para no marcar como mudo uno que está bien: música a 128 kbps son unos 16.000 bytes por
+  // segundo, y acá solo se rechaza por debajo de 800 (lo que ocupa el silencio).
+  const bytes = packets.reduce((a, p) => a + p.data.byteLength, 0), secs = buffer.length / sampleRate;
+  if (!packets.length) throw new Error('el codificador de audio no devolvió nada');
+  if (bytes < secs * 800) throw new Error('el codificador de audio devolvió casi nada (' + bytes + ' bytes para ' + secs.toFixed(0) + ' s)');
   if (!meta) meta = { decoderConfig: { codec: 'mp4a.40.2', sampleRate, numberOfChannels, description: buildAsc(sampleRate, numberOfChannels) } };
+  return { packets, meta };
+}
+/** Codifica y empuja los paquetes a `source` (EncodedAudioPacketSource('aac')). Se llama después de output.start(). */
+export async function encodeAacInto(source, buffer) {
+  const { packets, meta } = await encodeAac(buffer);
   for (const p of packets) await source.add(p, meta);
 }
 

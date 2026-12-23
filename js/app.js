@@ -4,7 +4,7 @@ import { support, openCamera, closeCamera, cameraSettings, recordClip, startTorc
 import { renderVideo, compressClip, normalizeClip, FrameSource, applyLook } from './render.js';
 import { EFFECTS, Effect } from './effects.js';
 import { drawOverlay, ensureFontLoaded, overlayParts } from './overlay.js';
-import { decodeAudio, waveformPeaks, audioContext } from './audio.js';
+import { decodeAudio, decodeMusicWindow, isSilent, waveformPeaks, audioContext } from './audio.js';
 import { videoThumb } from './render.js';
 import { openMusicIndex, fetchSong, savedMusicKey, saveMusicKey, normKey } from './musica.js';
 import { findHighlights } from './highlights.js';
@@ -12,7 +12,7 @@ import { FRAMES, drawFrame } from './frames.js';
 import { drawQr } from './qr.js';
 import { driveReady, shareLink, shareName, drivePing, driveUpload } from './drive.js';
 
-const APP_VERSION = 26; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
+const APP_VERSION = 27; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -118,8 +118,28 @@ function checkSupport() {
     <div>Compartir archivos: ${support.share ? '✅' : '❌ (se descarga el archivo)'}</div>
     <div>requestVideoFrameCallback: ${support.rvfc ? '✅' : '⚠️ no (captura por temporizador)'}</div>
     <div>Contexto seguro (HTTPS): ${window.isSecureContext ? '✅' : '❌'}</div>
-    <div id="storageLine"></div>`;
+    <div id="storageLine"></div>
+    <div id="musicReport"></div>`;
+  musicReport();
   db.usage().then(u => { if (u) $('storageLine').textContent = `Almacenamiento de la app: ${fmtBytes(u.usage || 0)} usados de ${fmtBytes(u.quota || 0)} disponibles.`; });
+}
+
+// Qué pasó con la música en los últimos videos, según lo que quedó anotado en cada uno. Se ve en Preparar evento →
+// Este teléfono → Estado del teléfono: sirve para saber por qué alguno salió mudo sin abrirlos de a uno.
+async function musicReport() {
+  const el = $('musicReport');
+  if (!el) return;
+  let vids = [];
+  try { vids = (await db.all('videos')).filter((v) => v.kind === 'edited' && v.audio !== undefined).sort((a, b) => b.created - a.created).slice(0, 80); } catch (e) { el.textContent = ''; return; }
+  if (!vids.length) { el.textContent = 'Música en los videos: todavía no hay videos editados para mirar.'; return; }
+  const p2 = (n) => String(n).padStart(2, '0');
+  const when = (v) => { const d = new Date(v.created); return p2(d.getDate()) + '/' + p2(d.getMonth() + 1) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+  const mudos = vids.filter((v) => v.audio !== true), salvados = vids.filter((v) => v.audio === true && v.audioRetry);
+  const lines = ['<b>Música en los últimos ' + vids.length + ' videos:</b> ' + (vids.length - mudos.length) + ' con música · ' + mudos.length + ' sin música' + (salvados.length ? ' · ' + salvados.length + ' con música gracias a un segundo intento' : '')];
+  for (const v of mudos.slice(0, 8)) lines.push('🔇 ' + when(v) + (v.music ? ' · “' + escapeHtml(v.music) + '”' : '') + ' · ' + escapeHtml(v.audio === null ? 'no había ninguna canción prendida' : v.audioError || 'la canción falló'));
+  if (mudos.length > 8) lines.push('… y ' + (mudos.length - 8) + ' más sin música.');
+  for (const v of salvados.slice(0, 5)) lines.push('⚠ ' + when(v) + ' · “' + escapeHtml(v.music) + '” · ' + escapeHtml(v.audioRetry));
+  el.innerHTML = lines.join('<br>');
 }
 
 // ---------- grabación ----------
@@ -372,7 +392,7 @@ async function processClip(clip, from, opts = {}) {
   busy('Editando el video… 0%', 0, true);
   try {
     const res = await renderVideo({
-      clip, settings: s, overlayImage: await getOverlayAssets(), endCard: await getEndCard(), music, canvas, signal: ctrl.signal,
+      clip, settings: s, overlayImage: await getOverlayAssets(), endCard: await getEndCard(), music, nextMusic: musicFallback(), canvas, signal: ctrl.signal,
       onProgress: (p) => busy(`Editando el video… ${Math.round(p * 100)}%`, p, true),
     });
     state.lastResult = res;
@@ -422,8 +442,13 @@ async function processClip(clip, from, opts = {}) {
 // Lo que se anota en cada video editado sobre su música: qué canción era y si de verdad quedó en el video. Así, si un
 // evento sale mudo, la galería dice cuáles y por qué (audio: true = con música, false = la canción falló, null = no
 // había ninguna canción prendida).
+// Si la música entró recién en un segundo intento o con otra canción, también queda anotado (audioRetry): así el
+// teléfono cuenta solo qué canción falló y por qué, aunque el video haya salido bien.
 function audioNote(music, res) {
-  return { music: music ? music.name : '', audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '', audioPath: (music && res.audioPath) || '' };
+  const tries = (music && res.audioTries) || [];
+  const used = (res.audio && res.audioName) || (music ? music.name : '');
+  const retry = res.audio && tries.length ? (used !== tries[0].name ? 'falló “' + tries[0].name + '”: ' + tries[0].why + '; se puso otra canción' : 'la primera vez falló: ' + tries[0].why + '; salió en el ' + (tries.length + 1) + 'º intento') : '';
+  return { music: used, audio: music ? !!res.audio : null, audioError: music && !res.audio ? res.audioError || 'no se pudo poner la canción' : '', audioPath: (music && res.audioPath) || '', ...(retry ? { audioRetry: retry } : {}) };
 }
 // De qué evento es un video: el nombre del evento y el texto que tenía puesto cuando se grabó. Es lo que separa bien
 // un evento de otro en la galería (la hora sola no alcanza: dos eventos pueden estar a 20 minutos, y un mismo evento
@@ -442,7 +467,7 @@ function saveThumb(vid, blob) {
 }
 function audioLabel(v) {
   if (v.kind !== 'edited' || v.audio === undefined) return '';
-  if (v.audio === true) return '🎵 ' + v.music + (v.audioPath ? ' (' + v.audioPath + ')' : '');
+  if (v.audio === true) return '🎵 ' + v.music + (v.audioPath ? ' (' + v.audioPath + ')' : '') + (v.audioRetry ? ' · ⚠ ' + v.audioRetry : '');
   return '🔇 sin música: ' + (v.audio === null ? 'no había ninguna canción prendida' : v.audioError || 'la canción falló');
 }
 function videoName(prefix) {
@@ -490,7 +515,7 @@ function showResult(res, music) {
   v.play().catch(() => {});
   const info = $('resultInfo');
   // (los datos técnicos quedan para las pruebas y para mirar con el dedo apretado; al personal no le sirven)
-  info.dataset.tech = fmtSec(res.duration) + ' · ' + res.width + '×' + res.height + ' · ' + fmtBytes(res.blob.size) + (music && res.audio !== false ? ' · 🎵 ' + music.name : ' · sin música' + (music ? ' (falló ' + music.name + ')' : '')) + (res.beats ? ' · al ritmo (' + Math.round(res.beats.bpm) + ' BPM)' : '');
+  info.dataset.tech = fmtSec(res.duration) + ' · ' + res.width + '×' + res.height + ' · ' + fmtBytes(res.blob.size) + (music && res.audio !== false ? ' · 🎵 ' + (res.audioName || music.name) + (res.audioTries && res.audioTries.length ? ' (después de ' + res.audioTries.length + (res.audioTries.length === 1 ? ' intento fallido)' : ' intentos fallidos)') : '') : ' · sin música' + (music ? ' (falló ' + music.name + ')' : '')) + (res.beats ? ' · al ritmo (' + Math.round(res.beats.bpm) + ' BPM)' : '');
   info.title = info.dataset.tech;
   info.textContent = from === 'record' ? '✓ Ya quedó guardado en la Galería' : from === 'preview' ? 'Prueba de ' + fmtSec(res.duration) + ' · este video no se guarda' : '';
   show('screen-result');
@@ -530,8 +555,28 @@ function beep(freq, dur) {
 }
 
 // ---------- música ----------
+// El archivo de cada canción se guarda UNA sola vez, cuando entra, y no se vuelve a escribir. Lo que después cambia
+// (si está prendida, sus puntos, su onda) va en una ficha aparte, chiquita ('meta:' + id). Antes, cada vez que se
+// prendía o apagaba una canción o se le movía un punto, se guardaba de nuevo la canción entera tal como había salido
+// de la memoria del teléfono. En el iPhone eso puede dejar el archivo ilegible (hay un error de Safari informado así,
+// WebKit 235687, visto en iOS 13 a 15 y todavía abierto); si pasa, esa canción no entra en los videos. No está
+// confirmado que sea lo que pasó en los teléfonos del dueño: se cambió porque no cuesta nada y saca el riesgo.
+const TRACK_STATE = ['enabled', 'start', 'sel', 'points', 'peaks'];
+function saveTrack(t) {
+  const m = { id: 'meta:' + t.id, kind: 'musicmeta', track: t.id };
+  for (const k of TRACK_STATE) if (t[k] !== undefined) m[k] = t[k];
+  return db.put('assets', m);
+}
+async function delTrack(id) { await db.del('assets', id); await db.del('assets', 'meta:' + id).catch(() => {}); }
+// Las canciones guardadas, cada una con lo último que dice su ficha.
+async function readTracks() {
+  const [songs, metas] = await Promise.all([db.byKind('music'), db.byKind('musicmeta')]);
+  const by = new Map(metas.map((m) => [m.track, m]));
+  for (const t of songs) { const m = by.get(t.id); if (m) for (const k of TRACK_STATE) if (m[k] !== undefined) t[k] = m[k]; }
+  return songs;
+}
 async function loadTracks() {
-  state.tracks = (await db.byKind('music')).sort((a, b) => (a.created || 0) - (b.created || 0));
+  state.tracks = (await readTracks()).sort((a, b) => (a.created || 0) - (b.created || 0));
 }
 // Cada canción tiene varios puntos fuertes (hasta 4) desde donde puede sonar: así 5 canciones dan unas 20 opciones.
 const MAX_POINTS = 4;
@@ -553,7 +598,7 @@ async function ensurePoints(t, decoded, force = false) {
   t.points = pts.map((x) => ({ t: x }));
   t.sel = Math.max(0, t.points.findIndex((x) => Math.abs(x.t - (t.start || 0)) < 0.01));
   t.start = t.points[t.sel].t;
-  try { await db.put('assets', t); } catch (e) { /* */ }
+  try { await saveTrack(t); } catch (e) { /* */ }
   return t.points;
 }
 // Para cada video: una canción y uno de sus puntos, al azar pero sin repetir hasta haber usado todos, y sin poner
@@ -572,7 +617,34 @@ async function pickMusic() {
   const key = bag.splice(i, 1)[0];
   const o = opts.find((x) => x.key === key);
   try { localStorage.setItem('booth360.musicBag', JSON.stringify(bag)); localStorage.setItem('booth360.musicLast', o.song); } catch (e) { /* */ }
-  return { blob: o.t.blob, start: o.start, name: o.t.name };
+  return { id: o.t.id, blob: o.t.blob, start: o.start, name: o.t.name, duration: o.t.duration || 0 };
+}
+// Si la canción elegida falla al armar el video. Primero se la vuelve a traer del teléfono: la que está en memoria
+// quedó "en la mano" desde que se abrió la app y puede haber dejado de servir (pasa en el iPhone después de horas).
+// Si tampoco sale, se prueba con otra canción prendida, también recién traída: un video con otra canción es mejor que
+// uno mudo. Devuelve una función para un video: recibe la canción que falló y da la siguiente opción (o null).
+function musicFallback() {
+  const tried = new Set(); let again = false;
+  const fresh = async (t) => { try { return (await db.get('assets', t.id)) || null; } catch (e) { console.warn('No se pudo volver a traer la canción', e); return null; } };
+  return async (m) => {
+    if (m.id) tried.add(m.id);
+    if (!again && m.id) {
+      again = true;
+      const t = await fresh(m);
+      if (t && t.blob) {
+        const i = state.tracks.findIndex((x) => x.id === t.id);
+        if (i >= 0) state.tracks[i].blob = t.blob; // (los próximos videos ya usan la recién traída)
+        return { ...m, blob: t.blob };
+      }
+    }
+    const otras = state.tracks.filter((t) => t.enabled !== false && !tried.has(t.id));
+    if (!otras.length) return null;
+    const o = otras[Math.floor(Math.random() * otras.length)];
+    const t = (await fresh(o)) || o;
+    if (t.blob && t !== o) o.blob = t.blob;
+    const pts = trackPoints(o);
+    return { id: o.id, blob: t.blob || o.blob, start: pts[Math.floor(Math.random() * pts.length)].t, name: o.name, duration: o.duration || 0 };
+  };
 }
 
 async function addMusicFiles(files) {
@@ -602,6 +674,32 @@ async function addMusicFiles(files) {
 // Formato: "B360MUS1" + largo del índice (uint32 LE) + índice JSON + las canciones una atrás de la otra. Se lee de a
 // una canción (file.slice), sin cargar el archivo entero en memoria.
 const PACK_MAGIC = 'B360MUS1';
+// "Revisar que las canciones se lean bien": trae de nuevo cada canción prendida de la memoria del teléfono y le
+// prepara el tramo que usaría un video, igual que al editar. Dice cuáles no se pueden leer y por qué; así se sabe
+// antes del evento, y no cuando un video ya salió sin música.
+async function checkSongs() {
+  const on = state.tracks.filter((t) => t.enabled !== false);
+  if (!on.length) { alert('No hay ninguna canción prendida: los videos van a salir sin música.'); return; }
+  const need = windowLength() + 4, malas = [], enteras = [];
+  let k = 0;
+  for (const t of on) {
+    busy('Revisando ' + t.name + '… (' + (++k) + ' de ' + on.length + ')', (k - 1) / on.length);
+    try {
+      const rec = await db.get('assets', t.id);
+      if (!rec || !rec.blob) throw new Error('no está guardada en el teléfono');
+      const pts = trackPoints(t), largo = (t.duration || 0) > need + 30;
+      let d;
+      try { d = (await decodeMusicWindow(rec.blob, pts[pts.length - 1].t, need, { whole: !largo })).decoded; }
+      catch (e) { d = await decodeAudio(rec.blob); enteras.push(t.name); } // (no salió el tramo: ¿se lee entera?)
+      if (isSilent(d)) throw new Error('se lee, pero está en silencio');
+      t.blob = rec.blob; // (los próximos videos usan la recién traída)
+    } catch (e) { malas.push('• ' + t.name + ': ' + (String((e && e.message) || '').slice(0, 80) || 'no se pudo leer')); }
+  }
+  busy(false);
+  const nota = enteras.length ? '\n\n(' + (enteras.length === 1 ? '1 solo se pudo leer entera' : enteras.length + ' solo se pudieron leer enteras') + ', que es más pesado para el teléfono: ' + enteras.join(', ') + '.)' : '';
+  if (!malas.length) alert((on.length === 1 ? 'La canción prendida se lee bien' : 'Las ' + on.length + ' canciones prendidas se leen bien') + ' en este teléfono.' + nota);
+  else alert('⚠ ' + (malas.length === 1 ? 'Hay 1 canción que no se puede leer' : 'Hay ' + malas.length + ' canciones que no se pueden leer') + ' (de ' + on.length + ' prendidas):\n' + malas.join('\n') + '\n\nBorralas con 🗑 y traelas de nuevo (☁ Bajar mis canciones, o ＋ Agregar canción). Mientras tanto, si una falla al armar un video, la app pone otra.' + nota);
+}
 async function isMusicPack(file) {
   try {
     if (/\.musica360$/i.test(file.name)) return true;
@@ -616,7 +714,7 @@ const songKey = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[
 // Guarda en el teléfono las canciones de una lista (la del archivo .musica360 o la que se baja cifrada). `getBlob`
 // trae el contenido de una canción y solo se llama para las que faltan.
 async function addSongs(tracks, getBlob, verb) {
-  const old = await db.byKind('music');
+  const old = await readTracks();
   let added = 0, had = 0, cuts = 0, k = 0;
   try {
     for (const t of tracks) {
@@ -631,7 +729,7 @@ async function addSongs(tracks, getBlob, verb) {
       if (Array.isArray(t.peaks) && t.peaks.length) rec.peaks = t.peaks;
       await db.put('assets', rec);
       added++;
-      for (const o of same) if (o.enabled !== false) { await db.put('assets', { ...o, enabled: false }); cuts++; }
+      for (const o of same) if (o.enabled !== false) { await saveTrack({ ...o, enabled: false }); cuts++; }
     }
   } finally {
     // (si se corta por la mitad, las que ya entraron quedan y se ven)
@@ -707,7 +805,7 @@ function renderMusicList() {
     const own = () => { if (!Array.isArray(t.points) || !t.points.length) t.points = [{ t: t.start || 0 }]; return t.points; };
     const cur = () => Math.max(0, Math.min(trackPoints(t).length - 1, t.sel || 0));
     let saveT = null;
-    const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => db.put('assets', t).catch(() => {}), 600); };
+    const persist = () => { clearTimeout(saveT); saveT = setTimeout(() => saveTrack(t).catch(() => {}), 600); };
     const chipsDraw = () => {
       const pts = trackPoints(t);
       chipBox.innerHTML = '';
@@ -760,8 +858,8 @@ function renderMusicList() {
       busy(false); startIn.value = t.start; draw(); renderSummary();
       toast(t.points.length === 1 ? 'Encontré 1 punto' : 'Encontré ' + t.points.length + ' puntos');
     };
-    el.querySelector('.en').addEventListener('change', async (ev) => { t.enabled = ev.target.checked; await db.put('assets', t); save(); });
-    el.querySelector('.del').addEventListener('click', async () => { if (!confirm('¿Borrar “' + t.name + '”?')) return; await db.del('assets', t.id); await loadTracks(); renderMusicList(); save(); });
+    el.querySelector('.en').addEventListener('change', async (ev) => { t.enabled = ev.target.checked; await saveTrack(t); save(); });
+    el.querySelector('.del').addEventListener('click', async () => { if (!confirm('¿Borrar “' + t.name + '”?')) return; await delTrack(t.id); await loadTracks(); renderMusicList(); save(); });
     el.querySelector('.play').addEventListener('click', (ev) => previewTrack(t, ev.currentTarget));
   }
 }
@@ -778,7 +876,7 @@ async function getPeaks(t) {
       const had = Array.isArray(t.points) && t.points.length;
       t.peaks = peaksOf(d);
       await ensurePoints(t, d);
-      if (had) { try { await db.put('assets', t); } catch (e) { /* */ } } else renderSummary();
+      if (had) { try { await saveTrack(t); } catch (e) { /* */ } } else renderSummary();
       return t.peaks;
     }));
     state.decodedCache.set(t.id, job);
@@ -913,7 +1011,7 @@ async function importEventFile(file) {
   if (!pkg || pkg.format !== 'booth360-evento' || !pkg.name) { toast('Ese archivo no es un evento de Booth 360'); return; }
   try {
     const tracks = Array.isArray(pkg.tracks) ? pkg.tracks : [];
-    const old = await db.byKind('music');
+    const old = await readTracks();
     const names = new Set(tracks.map((t) => t.name));
     let n = 0;
     for (const t of tracks) {
@@ -924,12 +1022,12 @@ async function importEventFile(file) {
       const blob = new Blob([bytes], { type: t.mime || 'audio/mpeg' });
       let duration = +t.duration || 0;
       if (!duration) { try { duration = (await decodeAudio(blob)).duration; } catch (e) { /* */ } }
-      for (const o of old) if (o.name === t.name) await db.del('assets', o.id); // la misma canción no queda dos veces
+      for (const o of old) if (o.name === t.name) await delTrack(o.id); // la misma canción no queda dos veces
       await db.put('assets', { id: db.uid(), kind: 'music', name: t.name, group: t.group || t.name, blob, start: +t.start || 0, points: [{ t: +t.start || 0 }], enabled: true, duration, created: Date.now() + n });
       n++;
     }
     // Las canciones son las mismas para todos los eventos: si el evento pide solo las suyas, las demás se apagan (no se borran).
-    if (pkg.onlyTheseTracks && tracks.length) for (const o of old) if (!names.has(o.name) && o.enabled !== false) await db.put('assets', { ...o, enabled: false });
+    if (pkg.onlyTheseTracks && tracks.length) for (const o of old) if (!names.has(o.name) && o.enabled !== false) await saveTrack({ ...o, enabled: false });
     const given = pkg.settings || {};
     const p = loadProfiles();
     // Si el evento ya existe (se reimporta, por ejemplo con canciones nuevas) se conserva lo que ya tenía preparado.
@@ -1408,6 +1506,7 @@ function bindSettings() {
   $('musicFile').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
   $('musicPack').onchange = (e) => { addMusicFiles([...e.target.files]); e.target.value = ''; };
   $('btnMusicCloud').onclick = () => downloadSongs();
+  $('btnMusicCheck').onclick = () => checkSongs();
   $('musicBeat').checked = s.music.beatSync !== false; $('musicBeat').onchange = (e) => { s.music.beatSync = e.target.checked; save(); };
 
   // duración y arranque
@@ -1844,7 +1943,7 @@ async function editBatch(vids, { skipped = 0, redo = false, extra = '' } = {}) {
         : await normalizeClip(v.blob, { fps: s.capture.fps, res: s.capture.res, maxSeconds: 60 });
       if (ctrl.signal.aborted) throw Object.assign(new Error('cancelado'), { name: 'AbortError' });
       const music = await pickMusic();
-      const res = await renderVideo({ clip, settings: s, overlayImage: assets, endCard, music, canvas, signal: ctrl.signal, onProgress: (p) => busy('Editando el video ' + tag + '… ' + Math.round(p * 100) + '%', (i + p) / n, true) });
+      const res = await renderVideo({ clip, settings: s, overlayImage: assets, endCard, music, nextMusic: musicFallback(), canvas, signal: ctrl.signal, onProgress: (p) => busy('Editando el video ' + tag + '… ' + Math.round(p * 100) + '%', (i + p) / n, true) });
       if (music && !res.audio) { stop = 'el video ' + tag + ' salió sin música (' + (res.audioError || 'la canción falló') + ') con “' + music.name + '”. Ese no se guardó'; break; }
       // (lo grabado sin achicar pasa a ser un original achicado, con otro número: el editado apunta a ese)
       const srcId = raw ? db.uid() : v.id;
@@ -2185,6 +2284,7 @@ async function init() {
     }
     updateTestInfo();
     drawOverlayPreview();
+    musicReport();
   };
   // "Preparar evento" se abre manteniéndolo apretado: es contra toques sin querer del personal, no una clave.
   // (un click que no viene de un dedo —las pruebas automáticas— abre directo)

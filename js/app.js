@@ -12,7 +12,7 @@ import { FRAMES, drawFrame } from './frames.js';
 import { drawQr } from './qr.js';
 import { driveReady, shareLink, shareName, drivePing, driveUpload } from './drive.js';
 
-const APP_VERSION = 24; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
+const APP_VERSION = 25; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -379,6 +379,10 @@ async function processClip(clip, from, opts = {}) {
     busy(false);
     if (music && !res.audio) console.warn('El video salió sin música:', res.audioError);
     let savedId = null;
+    // El número que va a tener el video sin editar de este (el original achicado). Queda anotado en el editado, así
+    // después se lo puede volver a editar sin tener que adivinar cuál era: "orig" en los recién grabados, y "from" en
+    // los que se editan desde la galería (ese además marca al original como "✓ ya editado").
+    const origId = from === 'record' || opts.rawId ? db.uid() : null;
     const flash = from === 'record' ? opts.flash : null;
     if (flash && flash.done) await Promise.race([flash.done, wait(3000)]);
     if (from === 'record' || from === 'edit') {
@@ -386,7 +390,7 @@ async function processClip(clip, from, opts = {}) {
         savedId = db.uid();
         // (con el puente de Drive puesto, el video se sube solo y el resultado muestra su QR)
         var cloud = BETA && driveReady(s.output) ? { name: shareName(videoName('360')), event: s.profileName || s.eventName || 'Evento', done: false } : null;
-        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), ...(flash ? { flash: flashNote(flash) } : {}), from: opts.srcId || null });
+        await db.put('videos', { id: savedId, created: Date.now(), kind: 'edited', cloud, name: videoName('360'), blob: res.blob, size: res.blob.size, duration: res.duration, ...audioNote(music, res), ...eventNote(), ...(flash ? { flash: flashNote(flash) } : {}), from: (opts.rawId && opts.srcId ? origId : opts.srcId) || null, ...(from === 'record' ? { orig: origId } : {}) });
       } catch (e) {
         console.warn(e);
         savedId = null;
@@ -400,7 +404,7 @@ async function processClip(clip, from, opts = {}) {
     // (si la canción elegida no entró en el video, se avisa: antes salía mudo sin decir nada)
     if (music && !res.audio) $('resultInfo').textContent = '⚠ Este video salió sin música' + (res.audioError ? ': ' + res.audioError : '') + '. Probá con otra canción (MP3 o M4A).';
     if (flash && !flash.ok && !flashWarned) { flashWarned = true; toast('💡 El flash no anduvo en este teléfono. El video se grabó bien igual.', 6000); }
-    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, null, opts.rawRec || null, res.thumbClean);
+    if (from === 'record' || opts.rawId) keepOriginal(clip, opts.rawId, origId, opts.rawRec || null, res.thumbClean);
     if (from === 'record' && s.output.autoShare) shareBlob(res.blob, videoName('360') + '.mp4', { auto: true });
   } catch (e) {
     busy(false);
@@ -1669,10 +1673,54 @@ function groupVideos(vids) { // (vienen del más nuevo al más viejo)
   for (const x of groups) x.id = x.vids[x.vids.length - 1].id; // (el más viejo del grupo: no cambia cuando se suman videos)
   return groups;
 }
+// De qué video sin editar salió cada editado: hace falta para volver a editarlo (se edita siempre desde el original,
+// nunca encima del que ya está editado). Los que se editaron desde la galería lo tienen anotado ("from") y los
+// grabados desde la versión 25 también ("orig"). Los grabados antes no, y se busca por el nombre, que lleva la hora:
+// al original se le pone el nombre apenas se guarda su editado, así que los dos quedan con la misma hora o a pocos
+// segundos. Si no hay uno seguro no se adivina: ese editado queda sin original (también pasa cuando el teléfono tenía
+// poco lugar y el original no se guardó, o si se borró).
+// Devuelve además cuáles editados ya tienen otro más nuevo (y que no salió mudo) hecho del mismo original.
+const PAIR_MS = 15000; // (lo que puede tardar el teléfono en guardar el editado; entre un video y el siguiente pasa bastante más)
+function nameStamp(v) {
+  const m = /^(?:360|original)_(.*)_(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)$/.exec(v.name || '');
+  return m ? { ev: m[1], t: new Date(+m[2], m[3] - 1, +m[4], +m[5], +m[6], +m[7]).getTime() } : null;
+}
+function linkOriginals(all) { // (vienen del más nuevo al más viejo)
+  const src = new Map(all.filter((v) => v.kind !== 'edited').map((v) => [v.id, v]));
+  const orig = new Map(), sueltos = [];
+  for (const e of all) {
+    if (e.kind !== 'edited') continue;
+    const o = src.get(e.from) || src.get(e.orig);
+    if (o) orig.set(e.id, o); else if (!e.orig) sueltos.push(e);
+  }
+  if (sueltos.length) {
+    const cand = [];
+    for (const o of src.values()) { if (o.kind !== 'original') continue; const s = nameStamp(o); if (s) cand.push({ o, s }); }
+    const mejor = new Map(); // de cada original, el editado que le quedó más cerca (uno solo)
+    for (const e of sueltos) {
+      const s = nameStamp(e);
+      if (!s) continue;
+      let pick = null, d = PAIR_MS + 1;
+      for (const c of cand) { const dt = c.s.t - s.t; if (c.s.ev === s.ev && dt >= 0 && dt < d) { pick = c.o; d = dt; } }
+      if (!pick) continue;
+      const b = mejor.get(pick.id);
+      if (!b || d < b.d) mejor.set(pick.id, { e, o: pick, d });
+    }
+    for (const b of mejor.values()) orig.set(b.e.id, b.o);
+  }
+  const old = new Set(), hecho = new Set();
+  for (const e of all) {
+    if (e.kind !== 'edited' || !orig.has(e.id)) continue;
+    const k = orig.get(e.id).id;
+    if (hecho.has(k)) old.add(e.id); else if (e.audio !== false) hecho.add(k);
+  }
+  return { orig, old };
+}
 const galOpen = new Map();   // grupos abiertos o cerrados a mano (si no, solo el más nuevo está abierto)
 let galSets = new Map();     // qué videos tiene cada grupo y cada hora (para "Elegir estos")
 let visibleIds = new Set();  // los videos que se ven (los de los grupos abiertos)
-const isPending = (v) => (galKind === 'original' ? !editedFrom.has(v.id) : !sharedIds.has(v.id));
+// (en "Editados" los que ya tienen uno más nuevo no cuentan como pendientes: ni de compartir ni de volver a editar)
+const isPending = (v) => (galKind === 'original' ? !editedFrom.has(v.id) : !sharedIds.has(v.id) && !(galData && galData.old.has(v.id)));
 // "Elegir estos": marca los de un grupo o de una hora (los que faltan editar o compartir; si no falta ninguno, todos).
 // Si ya estaban todos marcados, los saca.
 function pickSet(key) {
@@ -1718,12 +1766,16 @@ function updateSelBar() {
   $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length} videos)`
     : selected.size ? (selected.size === 1 ? 'Compartir 1 video' : `Compartir ${selected.size} videos`) : 'Tocá los videos que quieras';
   $('btnGalShare').disabled = !inBatches && !selected.size;
-  const canEdit = galKind === 'original' && !inBatches;
-  $('btnGalSelect').textContent = galKind === 'original' ? 'Elegir varios (para editarlos o compartirlos)' : 'Compartir varios';
-  $('btnGalEdit').classList.toggle('hidden', !canEdit);
+  // En "Sin editar" lo principal es editar; en "Editados" es compartir, y además se pueden volver a editar.
+  const sinEditar = galKind === 'original', cuantos = selected.size === 1 ? '1 video' : selected.size + ' videos';
+  $('btnGalSelect').textContent = sinEditar ? 'Elegir varios (para editarlos o compartirlos)' : 'Elegir varios (para compartirlos o volver a editarlos)';
+  $('btnGalEdit').classList.toggle('hidden', inBatches);
   $('btnGalEdit').disabled = !selected.size;
-  $('btnGalEdit').textContent = selected.size ? (selected.size === 1 ? '✨ Editar 1 video' : '✨ Editar ' + selected.size + ' videos') + ' con lo del evento' : '✨ Editar los elegidos';
-  $('btnGalShare').classList.toggle('primary', !canEdit); $('btnGalShare').classList.toggle('tall', !canEdit); $('btnGalShare').classList.toggle('small', canEdit);
+  $('btnGalEdit').textContent = sinEditar ? (selected.size ? '✨ Editar ' + cuantos + ' con lo del evento' : '✨ Editar los elegidos')
+    : selected.size ? '✨ Volver a editar ' + cuantos : '✨ Volver a editar los elegidos';
+  for (const [id, main] of [['btnGalEdit', sinEditar && !inBatches], ['btnGalShare', !sinEditar || inBatches]]) {
+    const b = $(id); b.classList.toggle('primary', main); b.classList.toggle('tall', main); b.classList.toggle('small', !main);
+  }
   $('btnGalAll').classList.toggle('hidden', inBatches);
   $('btnGalAll').textContent = selected.size ? 'Ninguno' : pending.length && pending.length < shown.length ? 'Los que faltan' : shown.length < galleryVids.length ? 'Todos los que se ven' : 'Todos';
   document.querySelectorAll('#galleryList .gitem').forEach((el) => {
@@ -1740,17 +1792,34 @@ function selectAllOrNone() {
   (pending.length ? pending : shown).forEach((v) => selected.add(v.id));
   updateSelBar();
 }
-// Editar varios de "Sin editar" de una sola vez, uno atrás del otro, con todo lo que tenga puesto el evento (texto,
-// marco, velocidades y música). No borra ni reemplaza nada: cada uno queda como un video editado nuevo y el original
-// sigue donde está. Si uno sale sin su música, se frena ahí y dice por qué, para no terminar con otra tanda muda. Los
-// que ya se editaron así se saltean: si se corta por la mitad, se vuelve a tocar y sigue con los que faltan.
+// Editar varios de una sola vez, uno atrás del otro, con todo lo que tenga puesto el evento (texto, marco, velocidades
+// y música). No borra ni reemplaza nada: cada uno queda como un video editado nuevo y lo que había sigue donde está.
+// Si uno sale sin su música, se frena ahí y dice por qué, para no terminar con otra tanda muda. Los que ya se
+// hicieron se saltean: si se corta por la mitad, se vuelven a elegir, se toca de nuevo y sigue con los que faltan.
+// En "Sin editar" se eligen los originales. En "Editados" se eligen los ya editados y se vuelve a editar el original
+// de cada uno (una sola vez por original, aunque se hayan elegido el viejo y el nuevo).
 async function editSelected() {
-  let vids = galleryVids.filter((v) => selected.has(v.id)).sort((a, b) => a.created - b.created);
-  if (!vids.length) return;
-  const fresh = vids.filter((v) => !editedFrom.has(v.id));
-  const skipped = fresh.length ? vids.length - fresh.length : 0;
-  if (!fresh.length) { if (!confirm((vids.length === 1 ? 'Ese video ya está editado' : 'Esos ' + vids.length + ' videos ya están editados') + '. ¿Hacerlos de nuevo?')) return; }
-  else vids = fresh;
+  const chosen = galleryVids.filter((v) => selected.has(v.id));
+  if (!chosen.length) return;
+  if (galKind === 'original') {
+    const fresh = chosen.filter((v) => !editedFrom.has(v.id));
+    if (!fresh.length && !confirm((chosen.length === 1 ? 'Ese video ya está editado' : 'Esos ' + chosen.length + ' videos ya están editados') + '. ¿Hacerlos de nuevo?')) return;
+    return editBatch(fresh.length ? fresh : chosen, { skipped: fresh.length ? chosen.length - fresh.length : 0 });
+  }
+  const link = galData.orig;
+  const con = chosen.filter((v) => link.has(v.id)), sin = chosen.length - con.length;
+  const porque = ' guardado su video sin editar (pasa si el teléfono tenía poco lugar cuando se grabó, o si se borró).';
+  if (!con.length) { alert((sin === 1 ? 'Ese video no se puede volver a editar: no tiene' : 'Esos ' + sin + ' videos no se pueden volver a editar: no tienen') + porque); return; }
+  const fresh = con.filter((v) => !galData.old.has(v.id));
+  if (!fresh.length && !confirm((con.length === 1 ? 'Ese video ya se volvió a editar' : 'Esos ' + con.length + ' videos ya se volvieron a editar') + '. ¿Hacerlos de nuevo?')) return;
+  const origs = new Map((fresh.length ? fresh : con).map((v) => [link.get(v.id).id, link.get(v.id)]));
+  const todos = new Set(con.map((v) => link.get(v.id).id));
+  return editBatch([...origs.values()], { skipped: todos.size - origs.size, redo: true,
+    extra: sin ? (sin === 1 ? 'A 1 de los elegidos no se lo pudo volver a editar: no tiene' : 'A ' + sin + ' de los elegidos no se los pudo volver a editar: no tienen') + porque : '' });
+}
+// vids: los videos sin editar que se van a editar. redo: se llegó desde "Editados" (se están volviendo a editar).
+async function editBatch(vids, { skipped = 0, redo = false, extra = '' } = {}) {
+  vids = [...vids].sort((a, b) => a.created - b.created);
   const s = state.settings;
   if (!state.tracks.some((t) => t.enabled !== false) && !confirm('No hay ninguna canción prendida en Preparar evento → Música: los videos van a salir SIN música.\n\n¿Editarlos igual?')) return;
   const canvas = $('renderCanvas');
@@ -1793,10 +1862,11 @@ async function editSelected() {
   if (done) galKind = 'edited';
   await renderGallery();
   show('screen-gallery');
-  const hechos = done === 1 ? 'Se editó 1 video' : 'Se editaron ' + done + ' videos';
   const guardados = (done === 1 ? '1 video quedó guardado' : done + ' videos quedaron guardados') + ' en Galería → Editados';
-  alert(stop ? 'La edición se frenó: ' + stop + '.\n\n' + (done ? 'Hasta ahí, ' + guardados + ' (de ' + n + ').' : 'No se editó ninguno.')
-    : 'Listo: ' + guardados + '. Los originales siguen en Sin editar.' + (skipped ? ' (' + skipped + ' ya estaban editados y se saltearon.)' : ''));
+  const antes = redo ? (done === 1 ? ' Es un video nuevo: el de antes sigue ahí, marcado “rehecho”.' : ' Son videos nuevos: los de antes siguen ahí, marcados “rehecho”.') : ' Los originales siguen en Sin editar.';
+  alert((stop ? 'La edición se frenó: ' + stop + '.\n\n' + (done ? 'Hasta ahí, ' + guardados + ' (de ' + n + ').' + (redo ? antes : '') : 'No se editó ninguno.')
+    : 'Listo: ' + guardados + '.' + antes + (skipped ? ' (' + skipped + (redo ? (skipped === 1 ? ' ya estaba vuelto a editar y se salteó.)' : ' ya estaban vueltos a editar y se saltearon.)') : ' ya estaban editados y se saltearon.)') : ''))
+    + (extra ? '\n\n' + extra : ''));
 }
 // Comparte los elegidos: en el iPhone se elige Drive o "Guardar en Archivos". Si son muchos, van en tandas.
 async function shareSelected() {
@@ -1866,7 +1936,7 @@ async function loadGallery() {
   const byId = new Map(all.map((v) => [v.id, v]));
   thumbQueue = thumbQueue.map((v) => byId.get(v.id)).filter(Boolean); // (los que siguen estando, recién leídos)
   const u = await db.usage();
-  galData = { stamp, all, ids: have, usage: u, low: !!(u && u.quota && (u.usage || 0) / u.quota > 0.8) };
+  galData = { stamp, all, ids: have, usage: u, low: !!(u && u.quota && (u.usage || 0) / u.quota > 0.8), ...linkOriginals(all) };
 }
 // Muestra la galería. Si no cambió ningún video desde la última lectura, solo vuelve a dibujar (al instante).
 async function renderGallery() {
@@ -1943,7 +2013,12 @@ function drawGallery() {
   function addTile(v) {
     const el = document.createElement('button'); el.className = 'gitem';
     const d = new Date(v.created);
-    el.innerHTML = `<img class="th" alt="" decoding="async">${v.kind === 'raw' ? '<span class="tag">sin terminar</span>' : v.kind === 'edited' && (v.audio === false || v.audio === null) ? '<span class="tag mute">🔇 sin música</span>' : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : ''}<span class="meta">${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
+    const mudo = v.kind === 'edited' && (v.audio === false || v.audio === null), viejo = v.kind === 'edited' && galData.old.has(v.id);
+    const tag = v.kind === 'raw' ? '<span class="tag">sin terminar</span>'
+      : viejo ? '<span class="tag ' + (mudo ? 'mute' : 'old') + '">' + (mudo ? '🔇' : '↻') + ' rehecho</span>'
+      : mudo ? '<span class="tag mute">🔇 sin música</span>'
+      : v.kind !== 'edited' && editedFrom.has(v.id) ? '<span class="tag done">✓ ya editado</span>' : '';
+    el.innerHTML = `<img class="th" alt="" decoding="async">${tag}<span class="meta">${p2(d.getHours())}:${p2(d.getMinutes())} · ${Math.round(v.duration || 0)} s</span>`;
     el.title = v.name;
     el.dataset.id = v.id;
     list.appendChild(el);
@@ -1953,7 +2028,11 @@ function drawGallery() {
       state.resultFrom = 'gallery';
       showResult({ blob: v.blob, duration: v.duration || 0, width: '', height: '', name: v.name }, null);
       state.viewing.id = v.id; state.viewing.kind = v.kind; state.viewing.rec = v; state.viewing.cloud = v.cloud || null; showQr();
-      $('btnEditThis').classList.toggle('hidden', v.kind === 'edited');
+      // (un editado se vuelve a editar desde su original; si no lo tiene guardado, no hay con qué)
+      const src = v.kind === 'edited' ? (galData && galData.orig.get(v.id)) || null : v;
+      state.viewing.src = src;
+      $('btnEditThis').classList.toggle('hidden', !src);
+      $('btnEditThis').textContent = v.kind === 'edited' ? '✨ Volver a editar este video' : '✨ Editar este video';
       $('resultInfo').textContent = `${v.kind !== 'edited' ? 'Sin editar · ' : ''}${p2(d.getDate())}/${p2(d.getMonth() + 1)} a las ${p2(d.getHours())}:${p2(d.getMinutes())} · ${fmtBytes(v.size || 0)}${audioLabel(v) ? ' · ' + audioLabel(v) : ''}${v.flash ? ' · 💡 flash: ' + v.flash : ''}`;
     };
   }
@@ -2113,7 +2192,7 @@ async function init() {
   lock.addEventListener('contextmenu', (e) => e.preventDefault());
   lock.addEventListener('click', (e) => { if (!e.isTrusted) return openSettings(null); if (!opened) toast('Para preparar el evento, dejá el dedo apretado sobre ese botón'); opened = false; });
   window.__boothPrepare = openSettings;
-  window.__boothPick = pickMusic; // (para las pruebas)
+  window.__boothPick = pickMusic; window.__boothLink = linkOriginals; // (para las pruebas)
   $('btnSettingsBack').onclick = () => { selectOverlayItem(null); $('eventName').blur(); show('screen-home'); renderSummary(); };
   $('btnGallery').onclick = () => { galKind = 'edited'; renderGallery(); show('screen-gallery'); };
   $('btnGalSelect').onclick = () => setSelecting(true);
@@ -2169,7 +2248,7 @@ async function init() {
     renderGallery(); show('screen-gallery');
   };
   $('btnAgain').onclick = () => { $('resultVideo').pause(); goRecord(); };
-  $('btnEditThis').onclick = () => { const v = state.viewing; if (v && v.blob) editVideo({ blob: v.blob, rec: v.rec }); };
+  $('btnEditThis').onclick = () => { const v = state.viewing, src = v && (v.src || v.rec); if (src && src.blob) editVideo({ blob: src.blob, rec: src }); };
   $('editFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) editVideo({ blob: f }); };
   // ✕ del resultado: vuelve a donde se estaba (inicio después de grabar, galería, o la preparación si era una prueba).
   $('btnResultBack').onclick = () => {

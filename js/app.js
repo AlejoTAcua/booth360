@@ -1722,6 +1722,7 @@ let visibleIds = new Set();  // los videos que se ven (los de los grupos abierto
 // (en "Editados" los que ya tienen uno más nuevo no cuentan como pendientes: ni de compartir ni de volver a editar)
 const isPending = (v) => (galKind === 'original' ? !editedFrom.has(v.id) : !sharedIds.has(v.id) && !(galData && galData.old.has(v.id)));
 // "Elegir estos": marca los de un grupo o de una hora (los que faltan editar o compartir; si no falta ninguno, todos).
+// Con los que faltan ya marcados, otro toque suma el resto (por ejemplo los ya compartidos, para volver a editarlos).
 // Si ya estaban todos marcados, los saca.
 function pickSet(key) {
   const ids = galSets.get(key) || [];
@@ -1729,7 +1730,7 @@ function pickSet(key) {
   if (ids.every((id) => selected.has(id))) ids.forEach((id) => selected.delete(id));
   else {
     const vids = galleryVids.filter((v) => ids.includes(v.id)), pend = vids.filter(isPending);
-    (pend.length ? pend : vids).forEach((v) => selected.add(v.id));
+    (pend.length && !pend.every((v) => selected.has(v.id)) ? pend : vids).forEach((v) => selected.add(v.id));
   }
   if (ids.some((id) => !visibleIds.has(id))) { galOpen.set(key.split('#')[0], true); renderGallery(); } // (si estaba cerrado, se abre para ver qué se eligió)
   else updateSelBar();

@@ -12,7 +12,7 @@ import { FRAMES, drawFrame } from './frames.js';
 import { drawQr } from './qr.js';
 import { driveReady, shareLink, shareName, drivePing, driveUpload } from './drive.js';
 
-const APP_VERSION = 25; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
+const APP_VERSION = 26; // (el mismo número que VERSION en sw.js: se ve en Preparar evento → Este teléfono → Estado del teléfono)
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -1741,7 +1741,10 @@ const SHARED_KEY = 'booth360.shared.v1';
 const sharedIds = new Set((() => { try { return JSON.parse(localStorage.getItem(SHARED_KEY) || '[]'); } catch (e) { return []; } })());
 const saveShared = () => { try { localStorage.setItem(SHARED_KEY, JSON.stringify([...sharedIds])); } catch (e) { /* */ } };
 // El iPhone cierra la app si se le pasan muchos videos de una: se comparten en tandas chicas, un toque por tanda.
-const BATCH_MAX = 5, BATCH_BYTES = 60 * 1048576;
+// Van de a 6. El tope de peso queda solo para los videos pesados (calidad Alta o muy largos): seis videos de calidad
+// Normal de hasta unos 45 s (28 MB cada uno) entran siempre. Con el tope de antes (60 MB), un video normal de 24 MB
+// ya cortaba la tanda en 2. Nadie midió cuánto aguanta el iPhone: si con 6 se cierra, bajar estos dos números.
+const BATCH_MAX = 6, BATCH_BYTES = 200 * 1048576;
 let batches = [], batchAt = 0;
 function makeBatches(vids) {
   const out = []; let cur = [], bytes = 0;
@@ -1764,7 +1767,7 @@ function updateSelBar() {
   $('galSelBar').classList.toggle('hidden', !selecting);
   $('btnGalSelect').classList.toggle('hidden', selecting || !galleryVids.length);
   const inBatches = batches.length > 0;
-  $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length} videos)`
+  $('btnGalShare').textContent = inBatches ? `Compartir tanda ${batchAt + 1} de ${batches.length} (${batches[batchAt].length === 1 ? '1 video' : batches[batchAt].length + ' videos'})`
     : selected.size ? (selected.size === 1 ? 'Compartir 1 video' : `Compartir ${selected.size} videos`) : 'Tocá los videos que quieras';
   $('btnGalShare').disabled = !inBatches && !selected.size;
   // En "Sin editar" lo principal es editar; en "Editados" es compartir, y además se pueden volver a editar.
